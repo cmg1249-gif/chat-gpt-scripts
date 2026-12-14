@@ -8,7 +8,7 @@ Learn binary, IPv4, subnetting, and the OSI model while reclaiming networks from
 
 ## RoomCam Control Center — v3.0.3 preview
 
-**Tailscale enrollment preview** · Use this branch’s tray host and browser viewer. Reuse an existing Tailscale device or authorize a new RoomCam device from a local viewer session. [First-time setup](TAILSCALE.md) · [Build instructions](CONTROL-CENTER.md#tailscale-viewer-variant)
+**Tailscale first** · Automatic tries Tailscale, LAN, Cloudflare and Pinggy in order. The viewer remembers the last successful Tailscale device. [Connection options](TAILSCALE.md) · [Build instructions](CONTROL-CENTER.md#tailscale-viewer-variant)
 
 [Download the Windows and Linux release](https://github.com/cmg1249-gif/chat-gpt-scripts/releases/tag/v3.0.3). The browser dashboard includes camera/desktop viewing, audio controls, and an authenticated PowerShell/Bash terminal on the sharing computer. LAN port 2220, Cloudflare, and an independent Pinggy TLS relay provide connection options.
 

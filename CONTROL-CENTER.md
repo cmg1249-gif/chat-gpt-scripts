@@ -36,7 +36,7 @@ The output is in the platform's dist directory. Use `--portaudio PATH` for a non
 
 **Refresh devices** reads [`tailscale status --json`](https://tailscale.com/docs/reference/tailscale-cli#status) locally. Windows expects the standard installation at `%ProgramFiles%\Tailscale\tailscale.exe`. Linux needs `tailscale` on the viewer's PATH. The list includes visible peers with [Tailscale IPv4 addresses](https://tailscale.com/docs/concepts/tailscale-ip-addresses), including devices that may not be running RoomCam. It does not probe those computers. The viewer checks the selected device ID again before connecting. If the list is empty, check the Tailscale account, device visibility and IPv4 availability. If the device is listed but unreachable, check its online state, RoomCam, tailnet access rules and host firewall for TCP 2220.
 
-The viewer uses the existing pinned TLS connection and owner login. It makes no LAN broadcast or RoomCam internet discovery requests in this mode. It stays on the selected endpoint if a read fails. After a host restart, disconnect and reconnect. Automatic mode keeps its original route order. This viewer preference does **not** disable the host's existing LAN or internet routes.
+The viewer uses the existing pinned TLS connection and owner login. Tailscale only makes no LAN broadcast or RoomCam internet discovery requests. It stays on the selected endpoint if a read fails. Automatic tries Tailscale first and falls back to LAN, Cloudflare and Pinggy. Reconnect after a host restart. The host's existing LAN and internet routes remain available.
 
 ### Run or build the dashboard viewer
 
@@ -61,7 +61,7 @@ For the eight Tailscale tests run `python -m unittest test_tailscale`. The tests
 
 ## Connections
 
-- **Automatic** tries LAN first, then Cloudflare and an independent Pinggy encrypted relay. Both providers run independently. Generic addresses such as `trycloudflare.com` are rejected.
+- **Automatic** tries a selected or remembered Tailscale device first, then LAN, Cloudflare and an independent Pinggy encrypted relay. Without a saved choice it can identify one RoomCam-named peer or a sole peer. [Selection and registration details](TAILSCALE.md)
 - LAN uses encrypted TCP **2220** and UDP **2220** discovery. An optional host IPv4 address can be entered in the viewer if broadcast discovery is blocked. Firewall rules and school Wi-Fi isolation can still prevent LAN access.
 - Cloudflare has QUIC/HTTP2 transport fallback over UDP/TCP **7844**. Pinggy uses the system's OpenSSH client (`ssh` and `ssh-keygen`) on TCP **443**, with a disposable SSH identity. The app does not install OpenSSH. The relay forwards host TLS; no browser certificate exception is needed. Networks allowing only browser HTTPS may still block SSH on 443.
 - Both internet providers currently use **ntfy.sh** for discovery. This is a remaining shared dependency. If discovery or both relays are blocked, ordinary internet access alone does not guarantee a connection. Free Pinggy tunnels expire after an hour; the app reconnects and advertises a new address. Interrupted audio/video streams may need restarting.

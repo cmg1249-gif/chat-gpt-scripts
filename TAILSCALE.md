@@ -4,7 +4,7 @@ Use the **webcam_server** and **viewer** from this variant for new registrations
 
 ## Already using Tailscale
 
-Start **webcam_server** on the sharing computer. Open **Connection options → Tailscale only** on the viewer, select the existing computer and connect. A connected native Tailscale client takes priority. RoomCam doesn't create another device or change the native client's settings. If the existing client is stopped or unavailable, reconnect it and restart the host.
+Start **webcam_server** on the sharing computer. Automatic tries Tailscale, LAN, Cloudflare and Pinggy in order. It remembers the last successful Tailscale device. With multiple possible targets, select the intended computer in Connection options. Choose **Tailscale only** to prevent fallback to a different active host. A connected native Tailscale client takes priority. RoomCam doesn't create another device or change the native client's settings. If the existing client is stopped or unavailable, reconnect it and restart the host.
 
 ## Register a new host
 

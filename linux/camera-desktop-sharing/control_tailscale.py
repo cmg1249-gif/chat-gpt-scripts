@@ -72,3 +72,14 @@ def selected_ip(device_id):
             if device['id'] == device_id:
                 return device['ip']
     raise ValueError('Refresh the list and select a Tailscale device.')
+
+
+def preferred_peer(peers, preferred=None):
+    """Choose one unambiguous target from local status, without probing peers."""
+    if preferred:
+        return next((d for d in peers if d['id'] == preferred), None)
+    named = [d for d in peers if d['name'].casefold().startswith('roomcam-')]
+    candidates = named or peers
+    if len(candidates) == 1:
+        return candidates[0]
+    return None

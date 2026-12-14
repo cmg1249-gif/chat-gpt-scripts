@@ -7,6 +7,7 @@ import tempfile
 import threading
 import types
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 from flask import Flask
@@ -14,8 +15,9 @@ from werkzeug.serving import make_server
 
 import control_tailscale as ts
 from control_host import ControlHost
-from control_listener import Listener
-from control_owner import owner_public
+from control_listener import Listener, Remote
+from control_owner import OwnerAuth, owner_public
+from control_profiles import VERSION
 from control_protocol import PORT, make_certificate
 
 IP = '100.98.76.54'
@@ -26,6 +28,16 @@ STATUS = dict(BackendState='Running', Peer={'key': PEER})
 
 
 class DeviceTests(unittest.TestCase):
+    def test_automatic_selection_without_scanning_or_guessing(self):
+        host = dict(name='roomcam-study', id='room')
+        other = dict(name='phone', id='other')
+        self.assertEqual(ts.preferred_peer([other, host]), host)
+        self.assertEqual(ts.preferred_peer([other, host], 'other'), other)
+        self.assertIsNone(ts.preferred_peer([other, host], 'removed-id'))
+        self.assertIsNone(ts.preferred_peer([other, dict(name='desktop', id='pc')]))
+        self.assertIsNone(ts.preferred_peer([host, dict(name='roomcam-2', id='second')]))
+        self.assertIsNone(ts.preferred_peer([]))
+
     def test_filtered_cli_output(self):
         peers = dict(STATUS['Peer'], retired=dict(PEER, ID='other', Online=False, TailscaleIPs=['100.64.0.1']),
                      lan=dict(PEER, TailscaleIPs=['192.168.1.1', '100.128.0.1', '100.63.255.255']),
@@ -96,6 +108,67 @@ class ViewerTests(unittest.TestCase):
             self.assertIn('2220', response.json['hint'])
             direct.assert_called_once_with(IP, '', owner=PUBLIC, direct=True)
             self.assertIsNone(self.listener.remote)
+
+    def test_default_prefers_tailscale_and_keeps_only_successful_peer_id(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.listener.profiles.directory = Path(directory)
+            with patch('control_listener.direct_candidate', return_value=('https://' + IP + ':2220', None, 'Local network')), \
+                    patch('control_listener.Remote') as remote:
+                remote.return_value.pair.return_value = dict(host='Test', platform='Linux', version=VERSION)
+                response = self.client.post('/connect', json=dict(password=SECRET), headers={'X-RoomCam-CSRF':self.listener.csrf})
+            self.assertEqual(response.json['route'], 'Tailscale')
+            self.assertEqual((Path(directory) / 'tailscale-device.txt').read_text(), 'device1')
+            restarted = Listener(directory)
+            self.addCleanup(restarted.package_directory.cleanup)
+            self.assertEqual(restarted.preferred_id, 'device1')
+
+    def test_auto_fallback_order(self):
+        routes = [('https://test-host-demo.trycloudflare.com', None, 'Cloudflare'),
+                  ('https://sample-123456.run.pinggy-free.link', None, 'Pinggy encrypted relay')]
+        seen = []
+        def dial(base, context, route, *args):
+            seen.append(route)
+            remote = Mock()
+            if route == 'Pinggy encrypted relay':
+                remote.pair.return_value = dict(host='Test', platform='Linux', version=VERSION)
+            else:
+                remote.pair.side_effect = OSError('offline')
+            return remote
+        with patch('control_listener.direct_candidate', return_value=('https://' + IP + ':2220', None, 'Local network')), \
+                patch('control_listener.find_lan', return_value=[('https://192.168.2.9:2220', None, 'Local network')]), \
+                patch('control_listener.find_internet', return_value=routes), patch('control_listener.Remote', side_effect=dial):
+            response = self.connect(mode='auto')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(seen, ['Tailscale','Local network','Cloudflare','Pinggy encrypted relay'])
+        self.assertIsNone(self.listener.preferred_id)
+
+    def test_auto_can_connect_locally_without_tailscale(self):
+        self.status.side_effect = ValueError('Tailscale not installed')
+        with patch('control_listener.find_lan', return_value=[('https://192.168.2.9:2220', None, 'Local network')]), \
+                patch('control_listener.Remote') as remote:
+            remote.return_value.pair.return_value = dict(host='Test', platform='Linux', version=VERSION)
+            response = self.connect(mode='auto')
+        self.assertEqual(response.json['route'], 'Local network')
+
+    def test_automatic_recovery_rejects_an_unrelated_host(self):
+        base = 'https://test-host-demo.trycloudflare.com'
+        remote = Remote(base, None, 'Cloudflare', '', 'fresh', 'test', SECRET, previous_password='previous')
+        remote.require_same_session = True
+        with patch.object(remote, 'json', return_value=OwnerAuth(PUBLIC, 'other').challenge(base)) as call:
+            with self.assertRaisesRegex(ValueError, 'current RoomCam session'):
+                remote.pair()
+            self.assertEqual(call.call_count, 1)
+
+    def test_auto_recovers_from_tailscale_to_lan_before_internet(self):
+        old = Remote('https://' + IP + ':2220', None, 'Tailscale', '', 'previous', 'test', SECRET)
+        self.listener.mode = 'auto'
+        self.listener.remote = old
+        lan = [('https://192.168.2.9:2220', None, 'Local network')]
+        with patch('control_listener.find_lan', return_value=lan), patch('control_listener.Remote') as remote:
+            remote.return_value.pair.return_value = dict(version=VERSION)
+            self.assertIs(self.listener.recover(old), remote.return_value)
+            self.assertEqual(remote.call_args.args[2], 'Local network')
+            self.assertTrue(remote.return_value.require_same_session)
 
     def test_real_tls_owner_login_and_dropped_connection(self):
         server = types.SimpleNamespace(app=Flask(__name__), session_id='test', PASSWORD=None,

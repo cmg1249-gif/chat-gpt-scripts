@@ -8,23 +8,23 @@
 <main><header><div><div class="eyebrow">YOUR REMOTE WORKSPACE</div><h1 id="title">Control center</h1></div><div class="header-right"><span class="badge" id="route">Offline</span><button id="disconnect" hidden>Disconnect</button></div></header>
 <div id="error" class="error" role="alert" hidden></div><div id="notice" role="status" aria-live="polite"></div>
 <section id="connect-card" class="card connect-card">
-<div><div class="eyebrow">SET UP HERE. JUST RUN THERE.</div><h2>Your remote workspace.</h2><p>Run RoomCam on the sharing computer. Connect here with your username and private connection password.</p><p>Camera, audio and terminal start only when you choose them.</p><small>New host? Connect on your local network first, then choose Authorize Tailscale.</small></div>
+<div><div class="eyebrow">SET UP HERE. JUST RUN THERE.</div><h2>Your remote workspace.</h2><p>Run RoomCam on the sharing computer. Connect here with your username and private connection password.</p><p>Camera, audio and terminal start only when you choose them.</p><small>Several devices on your tailnet? Pick the sharing computer in Connection options. This viewer remembers successful Tailscale connections.</small></div>
 <form id="connect-form"><div class="eyebrow">READY TO CONNECT</div><h2>Connect to your computer.</h2><label>Username<input id="username" value="admin" maxlength="64" autocomplete="username" required></label><label>Private connection password<input id="password" type="password" maxlength="128" autocomplete="current-password" placeholder="Enter your private connection password"></label><small id="saved-password">Use the private password supplied with your owner build.</small>
 <details><summary id="connection-summary">Connection options</summary>
 <label>Connection preference<select id="mode">
-<option value="auto">Automatic · local, then internet</option>
+<option value="auto">Automatic · Tailscale first</option>
 <option value="lan">Local network only</option>
 <option value="tailscale">Tailscale only</option>
 <option value="internet">Internet tunnel only</option>
 </select></label>
-<label id="lan-settings">Host IPv4 address <span class="muted">(optional)</span><input id="address" placeholder="For networks that block automatic discovery"></label>
 <div id="tailscale-settings" hidden>
-<label>Sharing computer<select id="tailscale-device" aria-describedby="tailscale-status" disabled required></select></label>
+<label>Tailscale computer<select id="tailscale-device" aria-describedby="tailscale-status" disabled></select></label>
 <button id="tailscale-refresh" type="button">Refresh devices</button>
 <small id="tailscale-status" role="status"></small>
 </div>
+<label id="lan-settings">LAN IPv4 address <span class="muted">(optional)</span><input id="address" placeholder="For networks that block automatic discovery"></label>
 </details>
-<button id="connect" class="primary" type="submit">Connect to computer <span>→</span></button><small id="connect-progress">Run webcam_server, then connect. Local network first, internet fallback.</small></form></section>
+<button id="connect" class="primary" type="submit">Connect to computer <span>→</span></button><small id="connect-progress">Tailscale first, then LAN, Cloudflare and Pinggy.</small></form></section>
 <div id="workspace" hidden><div class="stats"><div class="stat"><span>CONNECTED HOST</span><strong id="host-name">—</strong><small id="host-os">—</small></div><div class="stat"><span>CONNECTION</span><strong id="connection-name">—</strong><small id="connection-detail">Encrypted transport</small></div><div class="stat"><span>HOST ACTIVITY</span><strong id="capture-state">Capture off</strong><small id="shell-state">Shell closed</small></div></div>
 <section id="overview-panel" class="panel">
 <div class="card" id="enroll" hidden>

@@ -74,8 +74,8 @@ function renderEnrollment(info) {
     login: 'Match ' + info.name + ' with the host tray and Tailscale before approving.',
     admin: 'Approval for ' + info.name + ' is pending in the Tailscale admin console.',
     paused: 'An existing Tailscale client is unavailable. Reconnect it to use its registration.',
-    native: 'This host is already registered · ' + info.ip + '. Choose Tailscale only to connect over it.',
-    online: 'Registered · ' + info.name + ' · ' + info.ip + '. Choose Tailscale only next time you connect.',
+    native: 'Already registered · ' + info.ip + '. Select this computer in Connection options to use Tailscale.',
+    online: 'Registered · ' + info.name + ' · ' + info.ip + '. Automatic tries Tailscale first on your next connection.',
     reconnecting: 'Reconnecting to the registered tailnet…',
     failed: 'RoomCam could not start Tailscale. Check the host’s internet connection and retry.',
     expired: 'Setup expired. Request authorization again.'
@@ -117,7 +117,7 @@ $('enroll-open').onclick = () => {
 };
 $('enroll-cancel').onclick = () => enrollmentAction('cancel');
 const connectionHints = {
-  auto: 'Run webcam_server, then connect. Local network first, internet fallback.',
+  auto: 'Tailscale first, then LAN, Cloudflare and Pinggy.',
   lan: 'Connect using the local network only.',
   internet: 'Connect using an internet tunnel only.',
   tailscale: 'Only the selected Tailscale device will be used. No internet tunnel fallback.'
@@ -126,34 +126,39 @@ async function loadDevices() {
   const current = ++deviceRequest, picker = $('tailscale-device'), previous = picker.value;
   $('tailscale-refresh').disabled = true;
   $('tailscale-status').textContent = 'Reading devices from Tailscale…';
-  picker.replaceChildren(new Option('Choose a device', ''));
+  const auto = $('mode').value === 'auto';
+  picker.replaceChildren(new Option(auto ? 'Automatic selection' : 'Choose a device', ''));
   try {
-    const {devices} = await api('/tailscale/devices');
+    const {devices, preferred} = await api('/tailscale/devices');
     if (current !== deviceRequest) return;
     for (const device of devices) {
       const label = device.name + ' · ' + device.ip + (device.offline ? ' (offline)' : '');
-      picker.add(new Option(label, device.id, false, device.id === previous));
+      picker.add(new Option(label, device.id, false, device.id === (previous || preferred)));
     }
     $('tailscale-status').textContent = devices.length
-      ? 'Choose the computer running webcam_server. Both devices need Tailscale connected.'
+      ? auto ? 'Choose a preferred computer. If Tailscale fails, discovery may find another active RoomCam host.' : 'Only the selected Tailscale device will be used.'
       : 'No other IPv4 devices found. Connect the sharing computer to your tailnet, then refresh.';
   } catch (error) {
-    if (current === deviceRequest) $('tailscale-status').textContent = error.message;
+    if (current === deviceRequest) $('tailscale-status').textContent = error.message + (auto ? ' Other routes are available.' : '');
   } finally {
     if (current === deviceRequest) $('tailscale-refresh').disabled = false;
   }
 }
 function updateMode() {
-  const mode = $('mode').value, tailscale = mode === 'tailscale';
+  const mode = $('mode').value, tailscale = mode === 'tailscale', showPicker = tailscale || mode === 'auto';
   $('connection-summary').textContent = tailscale ? 'Connection options · Tailscale' : 'Connection options';
   $('lan-settings').hidden = tailscale || mode === 'internet';
-  $('tailscale-settings').hidden = !tailscale;
-  $('tailscale-device').disabled = !tailscale;
+  $('tailscale-settings').hidden = !showPicker;
+  $('tailscale-device').disabled = !showPicker;
+  $('tailscale-device').required = tailscale;
   $('connect-progress').textContent = connectionHints[mode];
-  if (tailscale) loadDevices();
+  if (showPicker && (tailscale || $('connection-summary').parentElement.open)) loadDevices();
   else ++deviceRequest;
 }
 $('mode').onchange = () => { clearError(); updateMode(); };
+$('connection-summary').parentElement.ontoggle = event => {
+  if (event.target.open && $('mode').value === 'auto') loadDevices();
+};
 $('tailscale-refresh').onclick = loadDevices;
 $('tailscale-device').oninvalid = () => { $('mode').closest('details').open = true; };
 updateMode();
@@ -161,7 +166,9 @@ $('connect-form').onsubmit = async event => {
   event.preventDefault(); clearError(); $('connect').disabled = true; $('connect').textContent = 'Connecting…'; $('connect-progress').textContent = 'Finding your host and authorizing your viewer…';
   try {
     const mode = $('mode').value;
-    const target = mode === 'tailscale' ? {device: $('tailscale-device').value} : {address: $('address').value};
+    const target = {};
+    if (mode === 'auto' || mode === 'tailscale') target.device = $('tailscale-device').value;
+    if (mode === 'auto' || mode === 'lan') target.address = $('address').value;
     const info = await api('/connect', 'POST', {username: $('username').value, password: $('password').value, mode, ...target});
     setConnected(true, info);
     await refreshState();

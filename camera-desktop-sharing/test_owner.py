@@ -127,6 +127,7 @@ class OwnerTests(unittest.TestCase):
 
 class OwnerListenerTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch('control_tailscale.devices', return_value=[]))
         self.listener = Listener()
         self.client = self.listener.app.test_client()
         self.client.post('/bootstrap', json={'token': self.listener.launch_token})

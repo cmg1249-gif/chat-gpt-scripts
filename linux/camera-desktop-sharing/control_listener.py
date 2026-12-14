@@ -35,6 +35,7 @@ class Remote:
         self.auth = 'Basic ' + base64.b64encode((username + ':' + password).encode()).decode()
         self.password = password
         self.previous_password = previous_password
+        self.require_same_session = False
 
     def open(self, path, method='GET', data=None, pairing=False):
         headers = {'Authorization': self.auth, 'X-RoomCam-Control': '1'}
@@ -84,6 +85,8 @@ class Remote:
                 self.auth = 'Basic ' + base64.b64encode((self.username + ':' + self.password).encode()).decode()
                 self.previous_password = None
                 return self.json('/control/status')
+            if self.require_same_session:
+                raise ValueError('Fallback did not confirm the current RoomCam session.')
             payload = sign_login(self.owner_secret, challenge, self.username, self.password)
             result = self.json('/owner-auth', 'POST', payload)
             self.code = normalize_code(result['code'])
@@ -161,28 +164,58 @@ class Listener:
         self.origin = ''
         self.activity = time.monotonic()
         self.profiles = ProfileStore(profile_directory)
+        self.mode = None
+        self.lan_address = ''
+        self.preferred_id = None
+        if self.profiles.directory:
+            try:
+                self.preferred_id = (self.profiles.directory / 'tailscale-device.txt').read_text(encoding='utf-8').strip()
+            except (OSError, ValueError):
+                pass
         self.package_lock = threading.Lock()
         self.packages = {}
         self.package_directory = tempfile.TemporaryDirectory(prefix='roomcam-host-packages-')
         self.install_routes()
 
+    def remember_peer(self, peer_id):
+        # Store only the stable Tailscale ID, never an IP or enrollment key.
+        self.preferred_id = peer_id
+        if self.profiles.directory:
+            try:
+                (self.profiles.directory / 'tailscale-device.txt').write_text(peer_id, encoding='utf-8')
+            except OSError:
+                pass  # A read-only profile should not invalidate a working login.
+
+    def recovery_candidates(self, previous):
+        if previous.route == control_tailscale.ROUTE and previous.owner_secret:
+            try:
+                owner = owner_public(previous.owner_secret)
+                if self.lan_address:
+                    yield direct_candidate(self.lan_address, previous.code, owner=owner)
+                else:
+                    yield from find_lan(previous.code, owner=owner)
+            except (OSError, ValueError):
+                pass
+        yield from self.candidates
+        if self.mode != 'lan':
+            try:
+                yield from (find_internet(previous.code, owner=owner_public(previous.owner_secret))
+                            if previous.owner_secret else find_internet(previous.code))
+            except (OSError, ValueError):
+                pass
+
     def recover(self, previous):
         with self.connect_lock:
             if self.remote is not previous:
                 return self.remote
-            if previous.route == control_tailscale.ROUTE:
+            if self.mode == 'tailscale':
                 # Keep polling the selected peer. Never discover a different route.
                 return None
             if time.monotonic() < self.recovery_after:
                 return None
             self.recovery_after = time.monotonic() + 15
-            candidates = list(self.candidates)
-            try:
-                candidates.extend(find_internet(previous.code, owner=owner_public(previous.owner_secret)) if previous.owner_secret else find_internet(previous.code))
-            except (OSError, ValueError):
-                pass
             seen = {previous.base}
-            for base, context, route in candidates:
+            for base, context, route in self.recovery_candidates(previous):
                 if base in seen:
                     continue
                 seen.add(base)
@@ -190,6 +223,8 @@ class Listener:
                 # password from a different route. Every owner login rotates it.
                 replacement = (Remote(base, context, route, previous.code, secrets.token_urlsafe(32), previous.username, previous.owner_secret, previous_password=previous.password)
                     if previous.owner_secret else Remote(base, context, route, previous.code, previous.password))
+                if previous.owner_secret and self.mode == 'auto':
+                    replacement.require_same_session = True
                 try:
                     status = replacement.pair()
                     if status.get('version') != VERSION:
@@ -197,7 +232,7 @@ class Listener:
                 except (OSError, ValueError, KeyError):
                     continue
                 self.remote = replacement
-                self.candidates = candidates
+                self.candidates = [(base, context, route)] + [c for c in self.candidates if c[0] != base]
                 return replacement
             return None
 
@@ -251,7 +286,9 @@ class Listener:
         @app.get('/tailscale/devices')
         def tailscale_devices():
             try:
-                return jsonify(devices=control_tailscale.devices())
+                devices = control_tailscale.devices()
+                preferred = control_tailscale.preferred_peer(devices, self.preferred_id)
+                return jsonify(devices=devices, preferred=preferred['id'] if preferred else None)
             except ValueError as exc:
                 return jsonify(error=str(exc)), 503
 
@@ -303,32 +340,46 @@ class Listener:
                 mode = data.get('mode', 'auto')
                 if mode not in ('auto', 'lan', 'internet', 'tailscale'):
                     raise ValueError('Unknown connection mode.')
-                candidates, errors = [], []
-                if mode == 'tailscale':
-                    if not owner:
-                        raise ValueError('Tailscale requires the private owner login.')
-                    ip = control_tailscale.selected_ip(data.get('device'))
-                    try:
-                        base, context, _ = direct_candidate(ip, code, owner=owner, direct=True)
-                        candidates.append((base, context, control_tailscale.ROUTE))
-                    except (OSError, ValueError) as exc:
-                        errors.append(str(exc))
-                elif mode != 'internet':
-                    if data.get('address'):
+                if mode == 'tailscale' and not owner:
+                    raise ValueError('Tailscale requires the private owner login.')
+                address = data.get('address') or ''
+                if not isinstance(address, str):
+                    raise ValueError('Invalid LAN address.')
+                address = address.strip()
+                errors = []
+                peer_id = data.get('device')
+                stages = ('tailscale', 'lan', 'internet') if mode == 'auto' else (mode,)
+                for stage in stages:
+                    candidates = []
+                    if stage == 'tailscale':
+                        if not owner:
+                            continue
+                        if mode == 'tailscale':
+                            ip = control_tailscale.selected_ip(peer_id)
+                        else:
+                            try:
+                                peer = control_tailscale.preferred_peer(control_tailscale.devices(), peer_id or self.preferred_id)
+                            except (OSError, ValueError) as exc:
+                                errors.append('Tailscale: ' + str(exc))
+                                continue
+                            if not peer:
+                                errors.append('Choose a Tailscale device under Connection options.')
+                                continue
+                            ip, peer_id = peer['ip'], peer['id']
                         try:
-                            candidates.append(direct_candidate(data['address'].strip(), code, owner=owner) if owner else direct_candidate(data['address'].strip(), code))
+                            base, context, _ = direct_candidate(ip, code, owner=owner, direct=True)
+                            candidates.append((base, context, control_tailscale.ROUTE))
                         except (OSError, ValueError) as exc:
-                            errors.append('Direct LAN: ' + str(exc))
-                    else:
+                            errors.append('Tailscale: ' + str(exc))
+                    elif stage == 'lan':
                         try:
-                            candidates.extend(find_lan(code, owner=owner) if owner else find_lan(code))
-                        except OSError as exc:
-                            errors.append('LAN discovery: ' + str(exc))
-                # Prefer LAN, then discover internet only if needed.
-                for stage in ('lan', 'internet'):
-                    if stage == 'internet':
-                        if mode in ('lan', 'tailscale'):
-                            break
+                            if address:
+                                candidates.append(direct_candidate(address, code, owner=owner) if owner else direct_candidate(address, code))
+                            else:
+                                candidates.extend(find_lan(code, owner=owner) if owner else find_lan(code))
+                        except (OSError, ValueError) as exc:
+                            errors.append('LAN: ' + str(exc))
+                    else:
                         try:
                             candidates = supplied or (find_internet(code, wait=15, owner=owner) if owner else find_internet(code, wait=15))
                         except (OSError, ValueError) as exc:
@@ -342,6 +393,10 @@ class Listener:
                             if status.get('version') != VERSION:
                                 raise ValueError('Incompatible host. Install the matching control-center host and listener.')
                             self.remote = remote
+                            self.mode = mode
+                            self.lan_address = address
+                            if stage == 'tailscale':
+                                self.remember_peer(peer_id)
                             self.candidates = list(candidates)
                             self.recovery_after = 0
                             return jsonify(connected=True, route=route, host=status['host'], platform=status['platform'], version=status['version'])
@@ -354,12 +409,11 @@ class Listener:
                                 errors.append(f'{route}: HTTP {exc.code}')
                         except (OSError, ValueError, KeyError) as exc:
                             errors.append(route + ': ' + str(exc))
-                    candidates = []
                 if mode == 'tailscale':
                     return jsonify(error='Could not connect over Tailscale. ' + ' '.join(errors),
                                    hint='Check that both devices are connected, webcam_server is running and TCP 2220 is allowed.'), 503
-                return jsonify(error='Could not connect. Make sure webcam_server is running. ' + ' '.join(errors[-3:]),
-                               hint='LAN uses port 2220. Internet routes use Cloudflare or Pinggy. The host needs no code or password entry.'), 503
+                return jsonify(error='Could not connect. Make sure webcam_server is running. ' + ' '.join(errors[-5:]),
+                               hint='Tailscale and LAN use TCP 2220. Internet routes use Cloudflare or Pinggy.'), 503
             except (ValueError, OSError) as exc:
                 return jsonify(error=str(exc)), 400
             finally:
