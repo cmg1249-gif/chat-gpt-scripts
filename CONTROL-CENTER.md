@@ -15,7 +15,20 @@ Use matching **3.0.3 preview** applications. The host ignores adjacent 3.0.2 pri
 
 ## Tailscale viewer variant
 
-Keep the [v3.0.3 host](https://github.com/cmg1249-gif/chat-gpt-scripts/releases/tag/v3.0.3) on the sharing computer. This branch adds one connection preference to the Windows and Linux browser viewers. The original release's viewer does not have the picker.
+For **new registrations**, use this branch's tray host and viewer. [Follow the enrollment guide](TAILSCALE.md). The [original v3.0.3 host](https://github.com/cmg1249-gif/chat-gpt-scripts/releases/tag/v3.0.3) remains compatible with the device picker on machines already connected to Tailscale.
+
+### Build both applications
+
+From the repository root use Python 3.12 with the platform requirements and Go 1.27.5. Place the official platform cloudflared binary in the corresponding camera-desktop-sharing directory. Use cloudflared.exe on Windows or cloudflared on Linux. Linux also needs Tk, X11, a system tray and libportaudio.so.2. The build includes the Go component and the browser dashboard.
+
+```sh
+python sync_control_center.py
+python build_tailscale.py
+```
+
+The output is in the platform's dist directory. Use `--portaudio PATH` for a nonstandard Linux library path. The older build scripts omit the embedded Tailscale component. Run `python -m unittest test_control test_profiles test_owner test_tailscale test_enrollment` from the platform directory.
+
+### Connect an existing device
 
 1. Connect both computers to [Tailscale](https://tailscale.com/download). The sharing computer must be visible to the viewer and allow TCP 2220 from it. Start the usual **webcam_server** on that computer.
 2. Open the Tailscale variant of the viewer. Use your existing RoomCam username and private owner password, or leave the password blank if already saved.

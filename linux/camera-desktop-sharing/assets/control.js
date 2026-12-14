@@ -28,7 +28,7 @@ function setConnected(value, info = {}) {
   $('route').textContent = value ? info.route : 'Offline'; $('route').classList.toggle('on', value); $('side-dot').classList.toggle('on', value);
   $('side-status').textContent = value ? 'Host connected' : 'No host connected';
   if (value) { $('host-name').textContent = info.host || 'Sharing computer'; $('host-os').textContent = info.platform || ''; $('connection-name').textContent = info.route; $('footer-status').textContent = 'Connected · ' + info.version; }
-  else { $('footer-status').textContent = 'Ready when you are.'; showTab('overview'); }
+  else { resetEnrollment(); $('footer-status').textContent = 'Ready when you are.'; showTab('overview'); }
 }
 function options(id, entries, selected) { $(id).replaceChildren(...entries.map(item => { const el = document.createElement('option'); el.value = item.id; el.textContent = item.name; el.selected = String(item.id) === String(selected); return el; })); }
 async function refreshDevices(probe = false) {
@@ -44,6 +44,12 @@ async function refreshState() {
   for (const [id, value] of [['mic', state.mic], ['desktop', state.desktop_audio]]) { $(id).querySelector('span').textContent = value ? 'On' : 'Off'; $(id).classList.toggle('on', value); }
   const health = await remote('/control/status');
   const connection = await api('/connection');
+  if (!connected) return;
+  if (connection.route === 'Local network' && health.tailscale) {
+    if (!enrolling || ['online', 'native'].includes(health.tailscale.state)) {
+      renderEnrollment(health.tailscale);
+    }
+  } else resetEnrollment();
   if (connection.connected && connection.route !== $('route').textContent) {
     $('route').textContent = connection.route; $('connection-name').textContent = connection.route;
     $('notice').textContent = 'Connection recovered using ' + connection.route + '. Restart viewing or listening if its stream stopped.';
@@ -54,6 +60,62 @@ async function refreshState() {
 }
 async function refreshLogs() { const log = await remote('/logs'); $('logs').textContent = log.lines.join('\n') || 'No activity yet.'; }
 let deviceRequest = 0;
+let enrollmentTimer, enrollmentGeneration = 0, enrolling = false, signInCode = '';
+function resetEnrollment() {
+  resetEnrollmentState();
+  $('enroll').hidden = true;
+}
+function renderEnrollment(info) {
+  const state = info.state, button = $('enroll-open');
+  const messages = {
+    idle: 'Add this host to your tailnet from this viewer.',
+    consent: 'Right-click the RoomCam tray icon on the sharing computer and allow setup from ' + info.address + '.',
+    starting: 'Waiting for Tailscale…',
+    login: 'Match ' + info.name + ' with the host tray and Tailscale before approving.',
+    admin: 'Approval for ' + info.name + ' is pending in the Tailscale admin console.',
+    paused: 'An existing Tailscale client is unavailable. Reconnect it to use its registration.',
+    native: 'This host is already registered · ' + info.ip + '. Choose Tailscale only to connect over it.',
+    online: 'Registered · ' + info.name + ' · ' + info.ip + '. Choose Tailscale only next time you connect.',
+    reconnecting: 'Reconnecting to the registered tailnet…',
+    failed: 'RoomCam could not start Tailscale. Check the host’s internet connection and retry.',
+    expired: 'Setup expired. Request authorization again.'
+  };
+  $('enroll').hidden = !messages[state];
+  $('enroll-status').textContent = messages[state] || '';
+  const waiting = ['consent', 'starting', 'login', 'admin'].includes(state);
+  if (!waiting) resetEnrollmentState();
+  signInCode = state === 'login' && typeof info.code === 'string' && /^[A-Za-z0-9_-]{6,128}$/.test(info.code) ? info.code : '';
+  $('enroll-cancel').hidden = !waiting;
+  button.hidden = !signInCode && !['idle','expired','failed'].includes(state) && !(waiting && !enrolling);
+  button.textContent = signInCode ? 'Sign in to Tailscale ↗' : waiting ? 'Resume setup' : 'Authorize Tailscale';
+}
+function resetEnrollmentState() {
+  clearTimeout(enrollmentTimer);
+  ++enrollmentGeneration;
+  enrolling = false;
+  signInCode = '';
+}
+async function enrollmentAction(action) {
+  clearTimeout(enrollmentTimer);
+  const generation = ++enrollmentGeneration;
+  enrolling = true;
+  $('enroll-open').disabled = true;
+  try {
+    const result = await api('/tailscale/authorize', 'POST', {action});
+    if (generation !== enrollmentGeneration || !connected) return;
+    renderEnrollment(result);
+    if (enrolling) enrollmentTimer = setTimeout(() => enrollmentAction('status'), 2000);
+  } catch (error) {
+    if (generation === enrollmentGeneration) { resetEnrollmentState(); fail(error); }
+  } finally { $('enroll-open').disabled = false; }
+}
+$('enroll-open').onclick = () => {
+  clearError();
+  if (signInCode) {
+    window.open('https://login.tailscale.com/a/' + signInCode, '_blank', 'noopener,noreferrer');
+  } else enrollmentAction('request');
+};
+$('enroll-cancel').onclick = () => enrollmentAction('cancel');
 const connectionHints = {
   auto: 'Run webcam_server, then connect. Local network first, internet fallback.',
   lan: 'Connect using the local network only.',

@@ -22,6 +22,7 @@ from control_terminal import Terminal
 from control_profiles import VERSION, read_host_profile
 from control_owner import OwnerAuth, owner_topic, session_proof
 from control_owner_public import OWNER_PUBLIC_KEY
+from tailscale_host import Enrollment, local_address, tray_icon
 
 
 
@@ -39,6 +40,7 @@ class ControlHost:
         self.lan_status = 'Starting'
         self.internet_status = 'Starting'
         self.tunnel = None
+        self.enrollment = None
         self.started = time.monotonic()
         self.install_routes()
 
@@ -130,6 +132,8 @@ class ControlHost:
             except ValueError as exc:
                 return jsonify(error=str(exc)), 403
             with server.pair_lock:
+                if self.enrollment:
+                    self.enrollment.cancel_pending()
                 self.terminal.close('Viewer connected')
                 server.stop_camera()
                 server.stop_mic()
@@ -147,10 +151,29 @@ class ControlHost:
                 return jsonify(error='Invalid identity challenge'), 400
             return jsonify(self.identity(nonce))
 
+        @app.post('/control/tailscale')
+        def authorize_tailscale():
+            if not self.enrollment or not self.owner_auth or not request.is_secure or not local_address(request.remote_addr):
+                return jsonify(error='Connect directly over the local network to set up Tailscale.'), 403
+            body = request.get_json(silent=True)
+            action = body.get('action') if isinstance(body, dict) else None
+            if action not in ('request', 'status', 'cancel'):
+                return jsonify(error='Invalid enrollment request.'), 400
+            with server.pair_lock:
+                if not server.is_authorized(request.authorization):
+                    return jsonify(error='Session expired.'), 403
+                try:
+                    info = self.enrollment.exchange(action, request.remote_addr, server.PASSWORD)
+                except PermissionError:
+                    return jsonify(error='Setup belongs to a different viewer.'), 403
+            response = jsonify(info)
+            response.headers['Cache-Control'] = 'no-store'
+            return response
+
         @app.get('/control/status', endpoint='control_status')
         def status():
             return jsonify(version=VERSION, host=platform.node(), platform=platform.system(),
-                           lan=self.lan_status,
+                           lan=self.lan_status, tailscale=self.enrollment.info if self.enrollment else None,
                            internet=self.tunnel.status if self.tunnel else self.internet_status,
                            uptime=int(time.monotonic() - self.started),
                            terminal=self.terminal.read(0)['running'])
@@ -186,6 +209,8 @@ class ControlHost:
                 return jsonify(error=str(exc)), 400
 
     def close(self):
+        if self.enrollment:
+            self.enrollment.close()
         self.terminal.close('Sharing host stopped')
 
 
@@ -206,21 +231,39 @@ def show_host(control, stop, headless=False):
         stop.set()
         icon.stop()
 
-    icon = pystray.Icon('roomcam-control', image, 'RoomCam starting',
-        menu=pystray.Menu(pystray.MenuItem('Stop sharing and close shell', close, default=True)))
+    enrollment = getattr(control, 'enrollment', None)
+    icon = tray_icon(pystray, image, close, enrollment)
     failures = []
 
     def setup(tray):
         try:
             tray.visible = True
+            # pystray's Xorg backend silently accepts a missing tray manager.
+            if getattr(tray, '_systray_manager', True) is None:
+                raise RuntimeError('An X11 system tray is required for sharing.')
+            last_state = None
+            if enrollment:
+                enrollment.resume()
             while not stop.is_set():
+                if getattr(tray, '_systray_manager', True) is None:
+                    raise RuntimeError('The X11 system tray closed.')
                 shell = control.terminal.read()['running']
                 server = control.server
                 capture = (server.camera is not None or server.desktop_wanted or
                            server.mic_stream is not None or server.mixer.desktop_subscription is not None)
                 state = 'SHELL ACTIVE' if shell else ('Capture active' if capture else 'Capture off')
                 paired = 'Paired' if server.PASSWORD else 'Waiting for viewer'
-                tray.title = f'RoomCam - {paired} - {state}'
+                suffix = ''
+                if enrollment:
+                    enrollment.expire()
+                    current = enrollment.info
+                    suffix = ' - Tailscale ' + current['state']
+                    if current['state'] == 'login':
+                        suffix += ' ' + current['name']
+                    if current != last_state:
+                        tray.update_menu()
+                        last_state = current
+                tray.title = f'RoomCam - {paired} - {state}' + suffix
                 if stop.wait(.5):
                     break
         except Exception as exc:
@@ -260,6 +303,8 @@ def run(server):
                 lan = make_server('127.0.0.1' if args.local else '0.0.0.0', 0 if args.local else PORT,
                                   server.app, threaded=True, ssl_context=tls_context)
                 control.port = lan.server_port
+                if not args.local and not args.headless:
+                    control.enrollment = Enrollment(control.port)
                 threading.Thread(target=lan.serve_forever, daemon=True).start()
                 control.lan_status = f'Ready on {control.port}'
             except (OSError, SystemExit) as exc:

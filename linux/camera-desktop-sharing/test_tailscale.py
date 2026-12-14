@@ -31,7 +31,7 @@ class DeviceTests(unittest.TestCase):
                      lan=dict(PEER, TailscaleIPs=['192.168.1.1', '100.128.0.1', '100.63.255.255']),
                      empty={}, bad=dict(PEER, TailscaleIPs=None))
         result = Mock(stdout=json.dumps(dict(STATUS, Peer=peers)))
-        with patch('shutil.which', return_value='/usr/bin/tailscale'), patch('subprocess.run', return_value=result) as run:
+        with patch.object(ts, 'cli_path', return_value='/usr/bin/tailscale'), patch('subprocess.run', return_value=result) as run:
             items = ts.devices()
         self.assertEqual(run.call_args.args[0][1:], ['status', '--json'])
         self.assertEqual(len(items), 2)
@@ -41,7 +41,7 @@ class DeviceTests(unittest.TestCase):
     def test_unavailable_cli(self):
         for error in (FileNotFoundError(), subprocess.TimeoutExpired('tailscale', 5),
                       subprocess.CalledProcessError(1, 'tailscale')):
-            with self.subTest(error=error), patch('shutil.which', return_value='/usr/bin/tailscale'), \
+            with self.subTest(error=error), patch.object(ts, 'cli_path', return_value='/usr/bin/tailscale'), \
                     patch('subprocess.run', side_effect=error), self.assertRaisesRegex(ValueError, 'Tailscale'):
                 ts.devices()
 

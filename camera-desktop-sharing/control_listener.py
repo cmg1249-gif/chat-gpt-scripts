@@ -255,6 +255,24 @@ class Listener:
             except ValueError as exc:
                 return jsonify(error=str(exc)), 503
 
+        @app.post('/tailscale/authorize')
+        def authorize_tailscale():
+            data = request.get_json(silent=True)
+            action = data.get('action') if isinstance(data, dict) else None
+            if action not in ('request', 'status', 'cancel'):
+                return jsonify(error='Invalid enrollment request.'), 400
+            with self.connect_lock:
+                remote = self.remote
+                if not remote or not remote.owner_secret or remote.route != 'Local network':
+                    return jsonify(error='Sign in over the local network first.'), 403
+                try:
+                    # No route recovery or replay for device registration.
+                    info = remote.json('/control/tailscale', 'POST', dict(action=action))
+                    remote.enrolling = info.get('state') in ('consent', 'starting', 'login', 'admin')
+                    return jsonify(info)
+                except (OSError, ValueError):
+                    return jsonify(error='Use the updated tray host on the same private network.'), 502
+
         @app.post('/connect')
         def connect():
             if not self.connect_lock.acquire(blocking=False):
@@ -403,6 +421,11 @@ class Listener:
             with self.connect_lock:
                 remote, self.remote = self.remote, None
             if remote:
+                if getattr(remote, 'enrolling', False) and remote.route == 'Local network':
+                    try:
+                        remote.json('/control/tailscale', 'POST', dict(action='cancel'))
+                    except (OSError, ValueError):
+                        pass
                 remote.stop()
             return jsonify(ok=True)
 

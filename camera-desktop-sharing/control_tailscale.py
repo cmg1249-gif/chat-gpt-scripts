@@ -1,4 +1,4 @@
-"""Viewer-only device picker backed by the local Tailscale client."""
+"""Local Tailscale client status and viewer device picker."""
 import ipaddress
 import json
 import os
@@ -10,12 +10,17 @@ NETWORK = ipaddress.IPv4Network('100.64.0.0/10')
 ROUTE = 'Tailscale'
 
 
-def _status():
+def cli_path():
     if os.name == 'nt':
         # Do not search for executables beside a downloaded viewer.
         cli = Path(os.environ.get('ProgramFiles', r'C:\Program Files')) / 'Tailscale' / 'tailscale.exe'
     else:
         cli = shutil.which('tailscale')
+    return cli if cli and Path(cli).is_file() else None
+
+
+def _status():
+    cli = cli_path()
     try:
         if not cli:
             raise FileNotFoundError
