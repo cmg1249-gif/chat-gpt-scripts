@@ -6,13 +6,23 @@ A collection of scripts and experimental projects built with ChatGPT.
 
 Learn binary, IPv4, subnetting, and the OSI model while reclaiming networks from an AI overlord. [Bitforge instructions and editable source](games/bitforge/) include **Version 1 Classic** and **Version 2 World Campaign**. [Download both versions](https://github.com/cmg1249-gif/chat-gpt-scripts/releases/tag/bitforge-v1-v2): download an HTML game, then open it in your browser. No Python, installation, or account is needed.
 
-## RoomCam Control Center — v3.0.3 preview
+## RoomCam Control Center — v3.0.4 preview
 
 **Tailscale first** · Automatic tries Tailscale, LAN, Cloudflare and Pinggy in order. The viewer remembers the last successful Tailscale device. [Connection options](TAILSCALE.md) · [Build instructions](CONTROL-CENTER.md#tailscale-viewer-variant)
 
-[Download the Windows and Linux release](https://github.com/cmg1249-gif/chat-gpt-scripts/releases/tag/v3.0.3). The browser dashboard includes camera/desktop viewing, audio controls, and an authenticated PowerShell/Bash terminal on the sharing computer. LAN port 2220, Cloudflare, and an independent Pinggy TLS relay provide connection options.
+[Download the Windows and Linux release](https://github.com/cmg1249-gif/chat-gpt-scripts/releases/tag/v3.0.4). The browser dashboard includes camera/desktop viewing, audio controls, and an authenticated PowerShell/Bash terminal on the sharing computer. LAN port 2220, Cloudflare, and an independent Pinggy TLS relay provide connection options.
 
 Run **webcam_server** on the sharing computer; it stays in the system tray. In **viewer**, use your username and private owner password. No host pairing window, code, approval click or generated host package is needed. This owner build embeds only the public verification key; the matching private credential is supplied separately to the owner and is never included in public downloads. See [setup instructions](CONTROL-CENTER.md) and [verification and limits](verification/OWNER-LOGIN.md).
+
+### Connect a new computer without LAN access
+
+**Only run this host on a computer you authorize the RoomCam build owner to administer.** The owner can access the camera, desktop, microphone and terminal. Download the viewer for the controlling computer and webcam_server for the sharing computer. On x86-64 Linux, give each downloaded file execute permission with `chmod +x viewer.elf` or `chmod +x webcam_server.elf`. The Linux host needs an X11 session and a working tray.
+
+1. If Tailscale is already connected on both machines, skip to step 3. Otherwise [install Tailscale](https://tailscale.com/download) and sign in on each device using the same tailnet.
+2. For key-based setup on a new machine, open [Keys](https://login.tailscale.com/admin/settings/keys), generate a short-lived [auth key](https://tailscale.com/docs/features/access-control/auth-keys) with **Reusable** and **Ephemeral** off, and use it once during native Tailscale setup. Generate a fresh key for each new machine. Complete device approval if required. Keep keys out of files, command history and releases.
+3. Check that the viewer can reach the host over Tailscale on TCP 2220. Start **webcam_server** on the host, then open **viewer** and connect with your RoomCam owner login. Check the **Tailscale** badge. To restrict the connection to one device, choose **Tailscale only** and select its name.
+
+Viewer-assisted registration still needs a working private LAN connection and one host tray approval. [Registration instructions](TAILSCALE.md)
 
 ## Find your program
 

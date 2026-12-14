@@ -100,7 +100,7 @@ def main():
                 except urllib.error.HTTPError as exc:
                     assert exc.code == 403
                 health = remote.pair()
-                assert health['version'] == '3.0.3-preview'
+                assert health['version'] == '3.0.4-preview'
                 print('PASS verified TLS and listener-owned pairing; wrong code rejected', flush=True)
                 remote.open_stream = remote.open
                 remote.json('/source/select?source=camera', 'POST')

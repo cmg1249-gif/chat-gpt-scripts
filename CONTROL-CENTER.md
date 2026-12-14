@@ -1,4 +1,4 @@
-# RoomCam Control Center — 3.0.3 preview
+# RoomCam Control Center — 3.0.4 preview
 
 This owner build restores the v2.0.2 setup experience with a browser dashboard, camera/desktop and audio controls, an interactive PowerShell or Bash terminal, and independent internet routes. Windows and Linux hosts and viewers can be mixed.
 
@@ -11,7 +11,7 @@ This owner build restores the v2.0.2 setup experience with a browser dashboard, 
 
 The public downloads contain the owner's **public verification key only**. The private credential is supplied separately to the owner and never published. These executables accept only that owner's credential; arbitrary newly chosen passwords do not work. An additional authorized viewer can enter the same private credential in its password field, or privately store it as `owner-password.txt` in `%LOCALAPPDATA%/RoomCam/listener` (Windows) or `~/.local/share/RoomCam/listener` (Linux). No credential file belongs on the sharing computer. Keep the private credential and backups private. Changing the owner key requires a matching host build.
 
-Use matching **3.0.3 preview** applications. The host ignores adjacent 3.0.2 private-package settings in its normal control-center mode. Old code/package endpoints remain for legacy diagnostic fixtures; production owner hosts reject first-claim pairing.
+Use matching **3.0.4 preview** applications. The host ignores adjacent 3.0.2 private-package settings in its normal control-center mode. Old code/package endpoints remain for legacy diagnostic fixtures; production owner hosts reject first-claim pairing.
 
 ## Tailscale viewer variant
 
@@ -50,11 +50,11 @@ python control_listener.py
 To create a standalone executable, stop the viewer and run the appropriate command in the same directory.
 
 ```powershell
-python -m PyInstaller --onefile --name RoomCam-Tailscale-v3.0.3 --add-data "control.html;." --add-data "assets;assets" control_listener.py
+python -m PyInstaller --onefile --name RoomCam-Tailscale-v3.0.4 --add-data "control.html;." --add-data "assets;assets" control_listener.py
 ```
 
 ```sh
-python -m PyInstaller --onefile --name RoomCam-Tailscale-v3.0.3.elf --add-data "control.html:." --add-data "assets:assets" control_listener.py
+python -m PyInstaller --onefile --name RoomCam-Tailscale-v3.0.4.elf --add-data "control.html:." --add-data "assets:assets" control_listener.py
 ```
 
 For the eight Tailscale tests run `python -m unittest test_tailscale`. The tests use simulated Tailscale status and a loopback TLS server with a disposable owner credential. For a live check, connect to an authorized second device, verify the **Tailscale** badge, then disconnect and confirm the viewer returns to **Offline**.
