@@ -8,6 +8,8 @@ Learn binary, IPv4, subnetting, and the OSI model while reclaiming networks from
 
 ## RoomCam Control Center — v3.0.3 preview
 
+**Tailscale viewer variant** · Keep the [v3.0.3 host](https://github.com/cmg1249-gif/chat-gpt-scripts/releases/tag/v3.0.3). Run this branch's viewer on Windows or Linux and select **Connection options → Tailscale only**. [Setup and build instructions](CONTROL-CENTER.md#tailscale-viewer-variant)
+
 [Download the Windows and Linux release](https://github.com/cmg1249-gif/chat-gpt-scripts/releases/tag/v3.0.3). The browser dashboard includes camera/desktop viewing, audio controls, and an authenticated PowerShell/Bash terminal on the sharing computer. LAN port 2220, Cloudflare, and an independent Pinggy TLS relay provide connection options.
 
 Run **webcam_server** on the sharing computer; it stays in the system tray. In **viewer**, use your username and private owner password. No host pairing window, code, approval click or generated host package is needed. This owner build embeds only the public verification key; the matching private credential is supplied separately to the owner and is never included in public downloads. See [setup instructions](CONTROL-CENTER.md) and [verification and limits](verification/OWNER-LOGIN.md).

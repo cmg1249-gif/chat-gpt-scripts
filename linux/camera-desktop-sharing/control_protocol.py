@@ -204,7 +204,19 @@ def find_lan(code, timeout=1.5, owner=None):
     return candidates
 
 
-def direct_candidate(address, code, owner=None):
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def viewer_opener(context, *, direct=False):
+    handlers = [NoRedirect(), urllib.request.HTTPSHandler(context=context)]
+    if direct:
+        handlers.append(urllib.request.ProxyHandler({}))
+    return urllib.request.build_opener(*handlers)
+
+
+def direct_candidate(address, code, owner=None, *, direct=False):
     # Explicit listener-supplied IPv4 address; no redirects or arbitrary URL paths.
     ip = str(ipaddress.IPv4Address(address))
     nonce = secrets.token_hex(16)
@@ -213,8 +225,11 @@ def direct_candidate(address, code, owner=None):
     context.check_hostname = False
     context.verify_mode = ssl.CERT_NONE
     # Bootstrap retrieves PUBLIC identity only. No pairing code/password is sent.
-    with urllib.request.urlopen(url + '/control/identity?nonce=' + nonce, context=context, timeout=4) as response:
+    opener = viewer_opener(context, direct=direct)
+    with opener.open(url + '/control/identity?nonce=' + nonce, timeout=4) as response:
         data = json.loads(response.read(8192))
     if not (owner_advert(data, owner, nonce) if owner else verified(data, code, nonce)):
-        raise ValueError('That computer did not prove it owns this pairing code.')
+        raise ValueError('That computer does not match this RoomCam login.')
+    if not isinstance(data.get('certificate'), str):
+        raise ValueError('Missing RoomCam host certificate.')
     return url, pinned_context(data['certificate']), 'Local network'

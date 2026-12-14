@@ -53,16 +53,60 @@ async function refreshState() {
   if (state.audio_error) fail(state.audio_error);
 }
 async function refreshLogs() { const log = await remote('/logs'); $('logs').textContent = log.lines.join('\n') || 'No activity yet.'; }
+let deviceRequest = 0;
+const connectionHints = {
+  auto: 'Run webcam_server, then connect. Local network first, internet fallback.',
+  lan: 'Connect using the local network only.',
+  internet: 'Connect using an internet tunnel only.',
+  tailscale: 'Only the selected Tailscale device will be used. No internet tunnel fallback.'
+};
+async function loadDevices() {
+  const current = ++deviceRequest, picker = $('tailscale-device'), previous = picker.value;
+  $('tailscale-refresh').disabled = true;
+  $('tailscale-status').textContent = 'Reading devices from Tailscale…';
+  picker.replaceChildren(new Option('Choose a device', ''));
+  try {
+    const {devices} = await api('/tailscale/devices');
+    if (current !== deviceRequest) return;
+    for (const device of devices) {
+      const label = device.name + ' · ' + device.ip + (device.offline ? ' (offline)' : '');
+      picker.add(new Option(label, device.id, false, device.id === previous));
+    }
+    $('tailscale-status').textContent = devices.length
+      ? 'Choose the computer running webcam_server. Both devices need Tailscale connected.'
+      : 'No other IPv4 devices found. Connect the sharing computer to your tailnet, then refresh.';
+  } catch (error) {
+    if (current === deviceRequest) $('tailscale-status').textContent = error.message;
+  } finally {
+    if (current === deviceRequest) $('tailscale-refresh').disabled = false;
+  }
+}
+function updateMode() {
+  const mode = $('mode').value, tailscale = mode === 'tailscale';
+  $('connection-summary').textContent = tailscale ? 'Connection options · Tailscale' : 'Connection options';
+  $('lan-settings').hidden = tailscale || mode === 'internet';
+  $('tailscale-settings').hidden = !tailscale;
+  $('tailscale-device').disabled = !tailscale;
+  $('connect-progress').textContent = connectionHints[mode];
+  if (tailscale) loadDevices();
+  else ++deviceRequest;
+}
+$('mode').onchange = () => { clearError(); updateMode(); };
+$('tailscale-refresh').onclick = loadDevices;
+$('tailscale-device').oninvalid = () => { $('mode').closest('details').open = true; };
+updateMode();
 $('connect-form').onsubmit = async event => {
   event.preventDefault(); clearError(); $('connect').disabled = true; $('connect').textContent = 'Connecting…'; $('connect-progress').textContent = 'Finding your host and authorizing your viewer…';
   try {
-    const info = await api('/connect', 'POST', {username: $('username').value, password: $('password').value, mode: $('mode').value, address: $('address').value});
+    const mode = $('mode').value;
+    const target = mode === 'tailscale' ? {device: $('tailscale-device').value} : {address: $('address').value};
+    const info = await api('/connect', 'POST', {username: $('username').value, password: $('password').value, mode, ...target});
     setConnected(true, info);
     await refreshState();
     // Device scanning is explicit: it may briefly open cameras on some systems.
     const displays = await remote('/monitors'); options('monitor', displays.monitors.map(m => ({id: m.id, name: m.name + ' · ' + m.width + ' × ' + m.height})), displays.selected);
   } catch (e) { fail(e); }
-  finally { $('connect').disabled = false; $('connect').innerHTML = 'Connect to computer <span>→</span>'; $('connect-progress').textContent = 'Run webcam_server, then connect. Local network first, internet fallback.'; }
+  finally { $('connect').disabled = false; $('connect').innerHTML = 'Connect to computer <span>→</span>'; $('connect-progress').textContent = connectionHints[$('mode').value]; }
 };
 function stopVideo() { viewing = false; $('feed').removeAttribute('src'); $('feed').hidden = true; $('empty-view').hidden = false; $('view-badge').textContent = 'Stopped'; $('view-badge').classList.remove('on'); $('view-detail').textContent = 'No video stream running'; $('start-view').textContent = 'Start viewing'; }
 async function startView() {

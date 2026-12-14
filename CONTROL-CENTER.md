@@ -13,6 +13,39 @@ The public downloads contain the owner's **public verification key only**. The p
 
 Use matching **3.0.3 preview** applications. The host ignores adjacent 3.0.2 private-package settings in its normal control-center mode. Old code/package endpoints remain for legacy diagnostic fixtures; production owner hosts reject first-claim pairing.
 
+## Tailscale viewer variant
+
+Keep the [v3.0.3 host](https://github.com/cmg1249-gif/chat-gpt-scripts/releases/tag/v3.0.3) on the sharing computer. This branch adds one connection preference to the Windows and Linux browser viewers. The original release's viewer does not have the picker.
+
+1. Connect both computers to [Tailscale](https://tailscale.com/download). The sharing computer must be visible to the viewer and allow TCP 2220 from it. Start the usual **webcam_server** on that computer.
+2. Open the Tailscale variant of the viewer. Use your existing RoomCam username and private owner password, or leave the password blank if already saved.
+3. Open **Connection options** and choose **Tailscale only**. Under **Sharing computer**, choose the device by name and IPv4 address, then click **Connect to computer**. The connection badge should read **Tailscale**.
+
+**Refresh devices** reads [`tailscale status --json`](https://tailscale.com/docs/reference/tailscale-cli#status) locally. Windows expects the standard installation at `%ProgramFiles%\Tailscale\tailscale.exe`. Linux needs `tailscale` on the viewer's PATH. The list includes visible peers with [Tailscale IPv4 addresses](https://tailscale.com/docs/concepts/tailscale-ip-addresses), including devices that may not be running RoomCam. It does not probe those computers. The viewer checks the selected device ID again before connecting. If the list is empty, check the Tailscale account, device visibility and IPv4 availability. If the device is listed but unreachable, check its online state, RoomCam, tailnet access rules and host firewall for TCP 2220.
+
+The viewer uses the existing pinned TLS connection and owner login. It makes no LAN broadcast or RoomCam internet discovery requests in this mode. It stays on the selected endpoint if a read fails. After a host restart, disconnect and reconnect. Automatic mode keeps its original route order. This viewer preference does **not** disable the host's existing LAN or internet routes.
+
+### Run or build the dashboard viewer
+
+Use Python 3.12 in `camera-desktop-sharing` on Windows or `linux/camera-desktop-sharing` on Linux. The browser-only build uses the same dashboard entry point as a normal launch of `viewer.py` and omits the optional legacy player. Use a fresh virtual environment.
+
+```sh
+python -m pip install Flask==3.1.3 cryptography==50.0.2 certifi==2026.7.22 pyinstaller==6.22.3
+python control_listener.py
+```
+
+To create a standalone executable, stop the viewer and run the appropriate command in the same directory.
+
+```powershell
+python -m PyInstaller --onefile --name RoomCam-Tailscale-v3.0.3 --add-data "control.html;." --add-data "assets;assets" control_listener.py
+```
+
+```sh
+python -m PyInstaller --onefile --name RoomCam-Tailscale-v3.0.3.elf --add-data "control.html:." --add-data "assets:assets" control_listener.py
+```
+
+For the eight Tailscale tests run `python -m unittest test_tailscale`. The tests use simulated Tailscale status and a loopback TLS server with a disposable owner credential. For a live check, connect to an authorized second device, verify the **Tailscale** badge, then disconnect and confirm the viewer returns to **Offline**.
+
 ## Connections
 
 - **Automatic** tries LAN first, then Cloudflare and an independent Pinggy encrypted relay. Both providers run independently. Generic addresses such as `trycloudflare.com` are rejected.

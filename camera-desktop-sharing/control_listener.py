@@ -18,6 +18,8 @@ import webbrowser
 
 from flask import Flask, Response, jsonify, request, send_from_directory, send_file
 from werkzeug.serving import make_server
+import control_tailscale
+from control_protocol import viewer_opener
 from control_protocol import APP, direct_candidate, find_lan, normalize_code, topic_for, tunnel_url, verified, internet_candidate, parse_connection_details, owner_internet_candidate
 from control_owner import owner_public, owner_topic, sign_login, saved_owner_secret, valid_username, session_proof
 from control_owner_public import OWNER_PUBLIC_KEY
@@ -44,11 +46,7 @@ class Remote:
             headers['Content-Type'] = 'application/json'
             data = json.dumps(data).encode()
         req = urllib.request.Request(self.base + path, data=data, method=method, headers=headers)
-        # No redirects: never forward credentials to a different host.
-        class NoRedirect(urllib.request.HTTPRedirectHandler):
-            def redirect_request(self, *args, **kwargs):
-                return None
-        opener = urllib.request.build_opener(NoRedirect(), urllib.request.HTTPSHandler(context=self.context))
+        opener = viewer_opener(self.context, direct=self.route == control_tailscale.ROUTE)
         return opener.open(req, timeout=12)
 
     def json(self, path, method='GET', data=None, pairing=False):
@@ -172,6 +170,9 @@ class Listener:
         with self.connect_lock:
             if self.remote is not previous:
                 return self.remote
+            if previous.route == control_tailscale.ROUTE:
+                # Keep polling the selected peer. Never discover a different route.
+                return None
             if time.monotonic() < self.recovery_after:
                 return None
             self.recovery_after = time.monotonic() + 15
@@ -247,6 +248,13 @@ class Listener:
             response.set_cookie('roomcam_listener', self.cookie, httponly=True, samesite='Strict')
             return response
 
+        @app.get('/tailscale/devices')
+        def tailscale_devices():
+            try:
+                return jsonify(devices=control_tailscale.devices())
+            except ValueError as exc:
+                return jsonify(error=str(exc)), 503
+
         @app.post('/connect')
         def connect():
             if not self.connect_lock.acquire(blocking=False):
@@ -275,10 +283,19 @@ class Listener:
                 if not isinstance(password, str) or not 8 <= len(password) <= 128:
                     raise ValueError('Choose a password with 8–128 characters.')
                 mode = data.get('mode', 'auto')
-                if mode not in ('auto', 'lan', 'internet'):
+                if mode not in ('auto', 'lan', 'internet', 'tailscale'):
                     raise ValueError('Unknown connection mode.')
                 candidates, errors = [], []
-                if mode != 'internet':
+                if mode == 'tailscale':
+                    if not owner:
+                        raise ValueError('Tailscale requires the private owner login.')
+                    ip = control_tailscale.selected_ip(data.get('device'))
+                    try:
+                        base, context, _ = direct_candidate(ip, code, owner=owner, direct=True)
+                        candidates.append((base, context, control_tailscale.ROUTE))
+                    except (OSError, ValueError) as exc:
+                        errors.append(str(exc))
+                elif mode != 'internet':
                     if data.get('address'):
                         try:
                             candidates.append(direct_candidate(data['address'].strip(), code, owner=owner) if owner else direct_candidate(data['address'].strip(), code))
@@ -292,7 +309,7 @@ class Listener:
                 # Prefer LAN, then discover internet only if needed.
                 for stage in ('lan', 'internet'):
                     if stage == 'internet':
-                        if mode == 'lan':
+                        if mode in ('lan', 'tailscale'):
                             break
                         try:
                             candidates = supplied or (find_internet(code, wait=15, owner=owner) if owner else find_internet(code, wait=15))
@@ -320,6 +337,9 @@ class Listener:
                         except (OSError, ValueError, KeyError) as exc:
                             errors.append(route + ': ' + str(exc))
                     candidates = []
+                if mode == 'tailscale':
+                    return jsonify(error='Could not connect over Tailscale. ' + ' '.join(errors),
+                                   hint='Check that both devices are connected, webcam_server is running and TCP 2220 is allowed.'), 503
                 return jsonify(error='Could not connect. Make sure webcam_server is running. ' + ' '.join(errors[-3:]),
                                hint='LAN uses port 2220. Internet routes use Cloudflare or Pinggy. The host needs no code or password entry.'), 503
             except (ValueError, OSError) as exc:
