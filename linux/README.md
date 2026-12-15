@@ -1,4 +1,4 @@
-> **Current release: [v3.0.1 Control Center](https://github.com/cmg1249-gif/chat-gpt-scripts/releases/tag/v3.0.1).** Use the matching new host and listener. Follow the [current setup instructions](../CONTROL-CENTER.md) for browser controls, pairing, terminal access, and connection fallbacks. The v2 instructions below describe the older release/legacy interface.
+> **Current release: [v3.0.6 Control Center](https://github.com/cmg1249-gif/chat-gpt-scripts/releases/tag/v3.0.6).** Follow the [current setup instructions](../CONTROL-CENTER.md). Use the matching host and viewer. The v2 instructions below describe the older release; the current host has no settings file or command-line options, and `build_roomcam.py` builds the current programs.
 
 # Linux downloads (Arch Linux x86_64)
 

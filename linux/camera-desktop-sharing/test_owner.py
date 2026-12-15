@@ -89,6 +89,7 @@ class OwnerTests(unittest.TestCase):
         signed = sign_login(SECRET, challenge, 'Connor-test', self.password)
         self.assertEqual(client.post('/owner-auth', json=signed).status_code, 403)
         headers = {'X-RoomCam-Control': '1'}
+        self.assertEqual(client.get('/control/status', auth=('Connor-test', self.password)).status_code, 401)
         self.assertEqual(client.post('/owner-auth', json=signed, headers=headers).status_code, 200)
         self.assertEqual(server.USERNAME, 'Connor-test')
         self.assertEqual(client.post('/owner-auth', json=signed, headers=headers).status_code, 403)
@@ -117,10 +118,10 @@ class OwnerTests(unittest.TestCase):
             for endpoint in ('https://172.24.12.20:2221', 'https://172.24.12.20:2220/other', 'https://host.example:2220', 'http://172.24.12.20:2220'):
                 self.assertFalse(control.endpoint_allowed(endpoint))
 
-    def test_discovery_rejects_generic_wrong_owner_and_expired_addresses(self):
+    def test_discovery_rejects_generic_and_wrong_owner_addresses(self):
         advert = dict(app=APP, owner=PUBLIC, created=int(time.time()), url='https://sample-host-test.trycloudflare.com')
         self.assertEqual(owner_internet_candidate(advert, PUBLIC)[2], 'Cloudflare')
-        for change in ({'url': 'https://trycloudflare.com'}, {'url': 'https://www.trycloudflare.com'}, {'owner': 'wrong'}, {'created': 0}, {'url': 'https://sample-host-test.trycloudflare.com/path'}):
+        for change in ({'url': 'https://trycloudflare.com'}, {'url': 'https://www.trycloudflare.com'}, {'owner': 'wrong'}, {'url': 'https://sample-host-test.trycloudflare.com/path'}):
             with self.assertRaises(ValueError):
                 owner_internet_candidate(dict(advert, **change), PUBLIC)
 
@@ -140,7 +141,7 @@ class OwnerListenerTests(unittest.TestCase):
         remote.pair.side_effect = [OSError('LAN blocked'), dict(host='Test', platform='Linux', version=VERSION)]
         lan = [('https://127.0.0.1:2220', None, 'Local network')]
         internet = [('https://sample-host-test.trycloudflare.com', None, 'Cloudflare')]
-        with patch('control_listener.OWNER_PUBLIC_KEY', PUBLIC), patch('control_listener.find_lan', return_value=lan), patch('control_listener.find_internet', return_value=internet), patch('control_listener.Remote', return_value=remote) as constructor:
+        with patch('control_listener.OWNER_PUBLIC_KEY', PUBLIC), patch('control_listener.find_tailscale', return_value=[]), patch('control_listener.find_lan', return_value=lan), patch('control_listener.find_internet', return_value=internet), patch('control_listener.Remote', return_value=remote) as constructor:
             response = self.client.post('/connect', json=dict(username='Connor-test', password=SECRET), headers=self.headers)
         self.assertEqual(response.status_code, 200, response.json)
         calls = constructor.call_args_list
@@ -152,12 +153,12 @@ class OwnerListenerTests(unittest.TestCase):
     def test_first_ever_internet_connection_does_not_require_local_pairing(self):
         remote = Mock()
         remote.pair.return_value = dict(host='Test', platform='Windows', version=VERSION)
-        with patch('control_listener.OWNER_PUBLIC_KEY', PUBLIC), patch('control_listener.find_lan', return_value=[]), patch('control_listener.find_internet', return_value=[('https://sample-host-test.trycloudflare.com', None, 'Cloudflare')]), patch('control_listener.Remote', return_value=remote):
+        with patch('control_listener.OWNER_PUBLIC_KEY', PUBLIC), patch('control_listener.find_tailscale', return_value=[]), patch('control_listener.find_lan', return_value=[]), patch('control_listener.find_internet', return_value=[('https://sample-host-test.trycloudflare.com', None, 'Cloudflare')]), patch('control_listener.Remote', return_value=remote):
             response = self.client.post('/connect', json=dict(username='test', password=SECRET), headers=self.headers)
         self.assertEqual(response.status_code, 200, response.json)
 
     def test_wrong_private_secret_fails_before_discovery(self):
-        with patch('control_listener.OWNER_PUBLIC_KEY', PUBLIC), patch('control_listener.find_lan') as lan:
+        with patch('control_listener.OWNER_PUBLIC_KEY', PUBLIC), patch('control_listener.find_tailscale', return_value=[]), patch('control_listener.find_lan') as lan:
             response = self.client.post('/connect', json=dict(username='test', password='another-test-secret-with-enough-characters'), headers=self.headers)
         self.assertEqual(response.status_code, 400)
         lan.assert_not_called()

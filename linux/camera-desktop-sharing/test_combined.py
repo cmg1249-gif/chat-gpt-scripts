@@ -41,14 +41,6 @@ class CombinedTests(unittest.TestCase):
             self.assertEqual(self.client.post(endpoint).status_code, 401)
         self.assertEqual(self.client.get('/monitors').status_code, 401)
 
-    def test_server_does_not_prompt_or_store_a_password(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory)/'config.ini'
-            with patch.dict(os.environ, {'ROOMCAM_CONFIG': str(path), 'ROOMCAM_PASSWORD': 'ignored-password'}):
-                config = server.load_config()
-            self.assertNotIn('password', config)
-            self.assertFalse(path.exists())
-
     def test_listener_pairing_and_lost_response_retry(self):
         server.PASSWORD = None
         server.pair_started = server.time.monotonic()

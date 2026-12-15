@@ -10,6 +10,7 @@ async function api(path, method = 'GET', data) {
   if (data !== undefined) { options.headers['Content-Type'] = 'application/json'; options.body = JSON.stringify(data); }
   const response = await fetch(path, options);
   const result = await response.json();
+  if (result.ended && connected) { stopVideo(); stopListening(); terminalUI(false); setConnected(false); }
   if (!response.ok) throw Error((result.error || `Request failed (${response.status})`) + (result.hint ? '\n' + result.hint : ''));
   return result;
 }
@@ -62,7 +63,7 @@ $('connect-form').onsubmit = async event => {
     // Device scanning is explicit: it may briefly open cameras on some systems.
     const displays = await remote('/monitors'); options('monitor', displays.monitors.map(m => ({id: m.id, name: m.name + ' · ' + m.width + ' × ' + m.height})), displays.selected);
   } catch (e) { fail(e); }
-  finally { $('connect').disabled = false; $('connect').innerHTML = 'Connect to computer <span>→</span>'; $('connect-progress').textContent = 'Run webcam_server, then connect. Local network first, internet fallback.'; }
+  finally { $('connect').disabled = false; $('connect').innerHTML = 'Connect to computer <span>→</span>'; $('connect-progress').textContent = 'Run webcam_server, then connect. Tailscale first, then local network, then internet.'; }
 };
 function stopVideo() { viewing = false; $('feed').removeAttribute('src'); $('feed').hidden = true; $('empty-view').hidden = false; $('view-badge').textContent = 'Stopped'; $('view-badge').classList.remove('on'); $('view-detail').textContent = 'No video stream running'; $('start-view').textContent = 'Start viewing'; }
 async function startView() {

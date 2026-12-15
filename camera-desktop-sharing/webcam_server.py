@@ -1,13 +1,10 @@
-"""Camera/desktop host with listener-owned pairing and a visible tray stop control.
+"""Camera, desktop and audio capture for the sharing host.
 
-Microphone and desktop-speaker audio share a timestamped stereo stream.
-Run webcam_server.exe, then choose the session password in viewer.exe.
+Run webcam_server and leave it in the tray. There is nothing to configure here:
+the viewer holds every setting. This computer shows who is connected and can stop them.
 """
 
-import argparse
-import json
 from pathlib import Path
-import configparser
 import datetime
 import hmac
 import logging
@@ -20,17 +17,14 @@ import sys
 import threading
 import time
 import traceback
-import urllib.request
 from collections import deque
 
 import cv2
 import sounddevice as sd
 from flask import Flask, Response, jsonify, request
-from werkzeug.serving import make_server
 from combined_media import AudioMixer, desktop_frames, list_monitors, RATE, CHANNELS as MIX_CHANNELS
-from connection import Tunnel, APP
+from connection import APP
 from discovery import discovery_key, signature
-from tls import HTTPS_CONTEXT
 
 # ---- Keep helper processes windowless (Windows) ----------------------------
 # pycloudflared starts cloudflared.exe with a plain subprocess.Popen, which on
@@ -47,18 +41,10 @@ if sys.platform == "win32":
 
     subprocess.Popen = _WindowlessPopen
 
-# ---- Config: you should NEVER need to edit this code -----------------------
-# Real settings are resolved at startup (see load_config) in this order:
-#   1. environment variable  (ROOMCAM_PASSWORD, ROOMCAM_TOPIC, ROOMCAM_PORT, ...)
-#   2. roomcam_config.ini     (written next to this file / the .exe)
-#   3. the defaults below; passwords are set only by listener pairing.
+# ---- Built-in defaults. The viewer changes sources and devices at run time. --
 DEFAULT_USERNAME = "admin"
-DEFAULT_TOPIC = "roomcam-audio-relay-7hq2v9nk3d"  # ntfy rendezvous topic
-DEFAULT_PORT = 5000
 DEFAULT_CAMERA_INDEX = 0
-DEFAULT_MIC_DEVICE = ""        # "" = default mic; or an index from `python -m sounddevice`
 DEFAULT_AUDIO_RATE = 16000     # 16 kHz mono = voice quality, ~256 kbit/s upload
-DEFAULT_TUNNEL = "yes"         # "no" = LAN only (skip Cloudflare + ntfy)
 # Video over the internet must fit your UPLOAD speed or it queues up and lags
 # seconds behind the audio. Measured at 640x480: quality 80 costs about
 # 9 Mbit/s at 30 fps. Capturing at 1280x720 instead triples that to roughly
@@ -71,20 +57,16 @@ DEFAULT_CAPTURE_HEIGHT = 0     # both must be set to take effect
 # video_fps and jpeg_quality are a CEILING, not a demand. With adaptive on,
 # the host measures what it is actually achieving and backs off when the
 # camera, the CPU or the uplink cannot keep up -- so the same settings work
-# on a slow laptop as on a fast desktop. Set it to "no" to pin the values.
-DEFAULT_ADAPTIVE = "yes"
+# on a slow laptop as on a fast desktop.
 MIN_FPS = 5                    # never drop below this
 MIN_QUALITY = 40               # nor below this
 
-# Filled in from config in __main__; functions read these globals at call time.
+# Functions read these globals at call time.
 USERNAME = DEFAULT_USERNAME
 PASSWORD = None
-NTFY_TOPIC = DEFAULT_TOPIC
-PORT = DEFAULT_PORT
 CAMERA_INDEX = DEFAULT_CAMERA_INDEX
 MIC_DEVICE = None
 SAMPLE_RATE = DEFAULT_AUDIO_RATE
-ENABLE_TUNNEL = True
 VIDEO_FPS = DEFAULT_VIDEO_FPS
 JPEG_QUALITY = DEFAULT_JPEG_QUALITY
 VIDEO_WIDTH = DEFAULT_VIDEO_WIDTH
@@ -678,23 +660,11 @@ def logs():
     return jsonify(lines=list(LOG_BUFFER))
 
 
-# ---- Config (promptable; never edit code) ----------------------------------
-CONFIG_FILENAME = "roomcam_config.ini"
-CONFIG_SECTION = "roomcam"
-
-
-def _config_path():
-    if os.environ.get("ROOMCAM_CONFIG"):
-        return os.environ["ROOMCAM_CONFIG"]
+# ---- Errors -----------------------------------------------------------------
+def _log_directory():
     if getattr(sys, "frozen", False):
-        base = os.path.dirname(sys.executable)
-    else:
-        base = os.path.dirname(os.path.abspath(__file__))
-    return os.path.join(base, CONFIG_FILENAME)
-
-
-def _has_console():
-    return sys.stdin is not None and sys.stdin.isatty()
+        return os.path.dirname(sys.executable)
+    return os.path.dirname(os.path.abspath(__file__))
 
 
 def report_fatal(summary, detail="", title="Ducky Cam Web could not start"):
@@ -705,7 +675,7 @@ def report_fatal(summary, detail="", title="Ducky Cam Web could not start"):
     tunnel or a bad config used to look like. Write the details to a log beside
     the exe. The tray control-center mode never opens an error dialog.
     """
-    path = os.path.join(os.path.dirname(_config_path()), "roomcam_error.log")
+    path = os.path.join(_log_directory(), "roomcam_error.log")
     stamp = f"{datetime.datetime.now():%Y-%m-%d %H:%M:%S}"
     try:
         with open(path, "a", encoding="utf-8") as fh:
@@ -714,162 +684,12 @@ def report_fatal(summary, detail="", title="Ducky Cam Web could not start"):
         path = "(could not write a log file)"
     if sys.stdout is not None:
         print(f"{summary}\n{detail}")
-    if '--legacy' in sys.argv and not _has_console():
-        try:
-            import tkinter as tk
-            from tkinter import messagebox
-            root = tk.Tk()
-            root.withdraw()
-            messagebox.showerror(
-                title, f"{summary}\n\nFull details were saved to:\n{path}"
-            )
-            root.destroy()
-        except Exception:  # noqa: BLE001
-            pass
-
-
-def load_config():
-    """Read optional device/network settings. Passwords are listener-owned."""
-    path = _config_path()
-    # interpolation=None: without it, configparser treats "%" as a variable
-    # reference, so a password containing one raises ValueError on write and
-    # on the next read. That crashed the no-console exe with no visible error.
-    cfg = configparser.ConfigParser(interpolation=None)
-    if os.path.exists(path):
-        cfg.read(path)
-    if not cfg.has_section(CONFIG_SECTION):
-        cfg.add_section(CONFIG_SECTION)
-
-    defaults = {
-        "username": DEFAULT_USERNAME,
-        "topic": DEFAULT_TOPIC,
-        "port": str(DEFAULT_PORT),
-        "camera_index": str(DEFAULT_CAMERA_INDEX),
-        "mic_device": DEFAULT_MIC_DEVICE,
-        "audio_rate": str(DEFAULT_AUDIO_RATE),
-        "tunnel": DEFAULT_TUNNEL,
-        "video_fps": str(DEFAULT_VIDEO_FPS),
-        "jpeg_quality": str(DEFAULT_JPEG_QUALITY),
-        "video_width": str(DEFAULT_VIDEO_WIDTH),
-        "capture_width": str(DEFAULT_CAPTURE_WIDTH),
-        "capture_height": str(DEFAULT_CAPTURE_HEIGHT),
-        "adaptive": DEFAULT_ADAPTIVE,
-    }
-    values = {}
-    for key, dflt in defaults.items():
-        env = os.environ.get("ROOMCAM_" + key.upper())
-        if env is not None and env != "":
-            values[key] = env
-        elif cfg.has_option(CONFIG_SECTION, key) and cfg.get(CONFIG_SECTION, key):
-            values[key] = cfg.get(CONFIG_SECTION, key)
-        else:
-            values[key] = dflt
-
-    return values
-
-
-def _setting(cfg, key, convert, label):
-    """Read one setting, and say which setting is wrong rather than dying with
-    a bare ValueError the user can't act on."""
-    raw = str(cfg[key]).strip()
-    try:
-        return convert(raw)
-    except (TypeError, ValueError):
-        raise SystemExit(
-            f"The '{key}' setting in {_config_path()} is '{raw}', which is not "
-            f"{label}. Fix that line (or delete the file to start fresh)."
-        )
 
 
 def main():
-    if '--legacy' not in sys.argv:
-        from control_host import run
-        return run(sys.modules[__name__])
-    sys.argv.remove('--legacy')
-    global USERNAME, PASSWORD, NTFY_TOPIC, PORT, CAMERA_INDEX, MIC_DEVICE
-    global SAMPLE_RATE, ENABLE_TUNNEL, VIDEO_FPS, JPEG_QUALITY, VIDEO_WIDTH
-    global CAPTURE_WIDTH, CAPTURE_HEIGHT, ADAPTIVE
-
-    _cfg = load_config()
-    USERNAME = _cfg["username"]
-    PASSWORD = None
-    NTFY_TOPIC = _cfg["topic"]
-    PORT = _setting(_cfg, "port", int, "a whole number")
-    CAMERA_INDEX = _setting(_cfg, "camera_index", int, "a whole number")
-    MIC_DEVICE = _setting(_cfg, "mic_device", int, "a whole number") \
-        if str(_cfg["mic_device"]).strip() else None
-    SAMPLE_RATE = _setting(_cfg, "audio_rate", int, "a whole number")
-    ENABLE_TUNNEL = str(_cfg["tunnel"]).strip().lower() in ("1", "yes", "true", "on")
-    VIDEO_FPS = _setting(_cfg, "video_fps", float, "a number")
-    JPEG_QUALITY = _setting(_cfg, "jpeg_quality", int, "a whole number")
-    VIDEO_WIDTH = _setting(_cfg, "video_width", int, "a whole number")
-    CAPTURE_WIDTH = _setting(_cfg, "capture_width", int, "a whole number")
-    CAPTURE_HEIGHT = _setting(_cfg, "capture_height", int, "a whole number")
-    ADAPTIVE = str(_cfg["adaptive"]).strip().lower() in ("1", "yes", "true", "on")
-
-    log("Ducky Cam Web with Audio starting. Camera + mic OFF until a viewer connects.")
-    log(f"Config file: {_config_path()}")
-    log("Change settings there or via ROOMCAM_* env vars -- no code edits.")
-    parser = argparse.ArgumentParser(description='Camera and desktop sharing host')
-    parser.add_argument('--local', action='store_true', help='Loopback only; no public tunnel')
-    parser.add_argument('--port', type=int)
-    parser.add_argument('--session-file', help='Write local test address')
-    parser.add_argument('--stop-after', type=float, default=0)
-    args = parser.parse_args()
-    if args.local:
-        ENABLE_TUNNEL = False
-    if args.port is not None:
-        PORT = args.port
-    web = make_server('127.0.0.1' if ENABLE_TUNNEL or args.local else '0.0.0.0', PORT, app, threaded=True)
-    PORT = web.server_port
-    if args.session_file:
-        Path(args.session_file).write_text(json.dumps({'url': f'http://127.0.0.1:{PORT}'}))
-    global tunnel
-    network = None
-    if ENABLE_TUNNEL:
-        tunnel = Tunnel(PORT, NTFY_TOPIC, None, log, advertisement, session_id)
-        network = threading.Thread(target=tunnel.run, daemon=True)
-        network.start()
-    threading.Thread(target=web.serve_forever, daemon=True).start()
-    mixer.start()
-    try:
-        run_tray(args.stop_after)
-    finally:
-        shutdown.set()
-        stop_camera()
-        stop_mic()
-        mixer.close()
-        if tunnel:
-            tunnel.close()
-            network.join(timeout=15)
-        web.shutdown()
-        web.server_close()
-
-
-def run_tray(stop_after=0):
-    import pystray
-    from PIL import Image, ImageDraw
-    image = Image.new('RGB', (64, 64), '#172b3a')
-    draw = ImageDraw.Draw(image)
-    draw.rectangle((10, 12, 54, 45), outline='#65e3a0', width=4)
-    draw.ellipse((24, 22, 40, 38), fill='#65e3a0')
-    def stop(icon=None, item=None):
-        shutdown.set()
-        if icon:
-            icon.stop()
-    icon = pystray.Icon('roomcam', image, 'RoomCam ready',
-                        menu=pystray.Menu(pystray.MenuItem('Stop sharing', stop)))
-    def setup(tray):
-        tray.visible = True
-        if stop_after:
-            timer = threading.Timer(stop_after, lambda: stop(tray))
-            timer.daemon = True
-            timer.start()
-        while not shutdown.wait(.5):
-            active = camera is not None or desktop_wanted or mic_stream is not None or mixer.desktop_subscription is not None
-            state = f'LIVE: {video_source}; mic {"on" if mic_stream else "off"}; desktop audio {"on" if mixer.desktop_subscription else "off"}' if active else (tunnel.status if tunnel else 'Local ready')
-            tray.title = ('RoomCam - ' + state)[:127]
-    icon.run(setup=setup)
+    """The viewer holds every setting. This computer shares, shows and stops."""
+    from control_host import run
+    return run(sys.modules[__name__])
 
 
 if __name__ == "__main__":

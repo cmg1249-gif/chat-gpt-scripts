@@ -16,6 +16,7 @@ import webcam_server as server
 from check_connection import synthetic_host, read_video, read_audio
 from control_host import ControlHost
 from control_listener import Listener, Remote
+from control_profiles import VERSION
 from control_protocol import Discovery, make_certificate, pinned_context
 
 
@@ -100,7 +101,7 @@ def main():
                 except urllib.error.HTTPError as exc:
                     assert exc.code == 403
                 health = remote.pair()
-                assert health['version'] == '3.0.3-preview'
+                assert health['version'] == VERSION
                 print('PASS verified TLS and listener-owned pairing; wrong code rejected', flush=True)
                 remote.open_stream = remote.open
                 remote.json('/source/select?source=camera', 'POST')

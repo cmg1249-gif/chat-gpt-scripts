@@ -18,11 +18,16 @@ import webbrowser
 
 from flask import Flask, Response, jsonify, request, send_from_directory, send_file
 from werkzeug.serving import make_server
-from control_protocol import APP, direct_candidate, find_lan, normalize_code, topic_for, tunnel_url, verified, internet_candidate, parse_connection_details, owner_internet_candidate
+from control_protocol import APP, direct_candidate, find_lan, normalize_code, topic_for, tunnel_url, verified, internet_candidate, parse_connection_details, owner_internet_candidate, certificate_of, viewer_opener
 from control_owner import owner_public, owner_topic, sign_login, saved_owner_secret, valid_username, session_proof
 from control_owner_public import OWNER_PUBLIC_KEY
+from tailnet import find_tailscale, is_tailscale
 from tls import HTTPS_CONTEXT
 from control_profiles import VERSION, ProfileStore, data_directory, host_binary, write_host_package
+
+
+class Refused(Exception):
+    """Turned away at the sharing computer. Never retry this on another route."""
 
 
 class Remote:
@@ -33,6 +38,7 @@ class Remote:
         self.auth = 'Basic ' + base64.b64encode((username + ':' + password).encode()).decode()
         self.password = password
         self.previous_password = previous_password
+        self.resume_only = False
 
     def open(self, path, method='GET', data=None, pairing=False):
         headers = {'Authorization': self.auth, 'X-RoomCam-Control': '1'}
@@ -45,11 +51,7 @@ class Remote:
             data = json.dumps(data).encode()
         req = urllib.request.Request(self.base + path, data=data, method=method, headers=headers)
         # No redirects: never forward credentials to a different host.
-        class NoRedirect(urllib.request.HTTPRedirectHandler):
-            def redirect_request(self, *args, **kwargs):
-                return None
-        opener = urllib.request.build_opener(NoRedirect(), urllib.request.HTTPSHandler(context=self.context))
-        return opener.open(req, timeout=12)
+        return viewer_opener(self.context, self.base).open(req, timeout=12)
 
     def json(self, path, method='GET', data=None, pairing=False):
         with self.open(path, method, data, pairing) as response:
@@ -70,6 +72,8 @@ class Remote:
                 time.sleep(1 + attempt)
             if challenge.get('owner') != owner_public(self.owner_secret):
                 raise ValueError('Host does not accept your private connection password.')
+            if challenge.get('version', VERSION) != VERSION:
+                raise ValueError('Incompatible host. Install the matching webcam_server and viewer.')
             if challenge.get('endpoint') != self.base:
                 raise ValueError('Host login belongs to a different destination.')
             if not tunnel_url(self.base):
@@ -86,8 +90,15 @@ class Remote:
                 self.auth = 'Basic ' + base64.b64encode((self.username + ':' + self.password).encode()).decode()
                 self.previous_password = None
                 return self.json('/control/status')
+            if self.resume_only:
+                raise ValueError('That route does not lead to the current session.')
             payload = sign_login(self.owner_secret, challenge, self.username, self.password)
-            result = self.json('/owner-auth', 'POST', payload)
+            try:
+                result = self.json('/owner-auth', 'POST', payload)
+            except urllib.error.HTTPError as exc:
+                if exc.code == 423:
+                    raise Refused('The sharing computer refused this connection.') from exc
+                raise
             self.code = normalize_code(result['code'])
             return self.json('/control/status')
         try:
@@ -111,7 +122,7 @@ class Remote:
         return self.json('/control/status')
 
     def stop(self):
-        for path, method in (('/terminal', 'DELETE'), ('/stop', 'POST'), ('/mic/stop', 'POST'), ('/desktop-audio/stop', 'POST')):
+        for path, method in (('/terminal', 'DELETE'), ('/stop', 'POST'), ('/mic/stop', 'POST'), ('/desktop-audio/stop', 'POST'), ('/control/end', 'POST')):
             try:
                 self.json(path, method)
             except (OSError, ValueError):
@@ -159,6 +170,7 @@ class Listener:
         self.remote = None
         self.candidates = []
         self.recovery_after = 0
+        self.mode, self.address = 'auto', ''
         self.connect_lock = threading.Lock()
         self.origin = ''
         self.activity = time.monotonic()
@@ -175,13 +187,19 @@ class Listener:
             if time.monotonic() < self.recovery_after:
                 return None
             self.recovery_after = time.monotonic() + 15
-            candidates = list(self.candidates)
-            try:
-                candidates.extend(find_internet(previous.code, owner=owner_public(previous.owner_secret)) if previous.owner_secret else find_internet(previous.code))
-            except (OSError, ValueError):
-                pass
+            owner = owner_public(previous.owner_secret) if previous.owner_secret else None
+
+            def routes():
+                yield from self.candidates
+                # Same order as connecting, and never outside the chosen mode.
+                for stage in self.stages(self.mode, owner):
+                    try:
+                        yield from self.find(stage, previous.code, owner, self.address, 0)
+                    except (OSError, ValueError):
+                        continue
+
             seen = {previous.base}
-            for base, context, route in candidates:
+            for base, context, route in routes():
                 if base in seen:
                     continue
                 seen.add(base)
@@ -189,6 +207,9 @@ class Listener:
                 # password from a different route. Every owner login rotates it.
                 replacement = (Remote(base, context, route, previous.code, secrets.token_urlsafe(32), previous.username, previous.owner_secret, previous_password=previous.password)
                     if previous.owner_secret else Remote(base, context, route, previous.code, previous.password))
+                # A route may change under the current session. A session that ended
+                # is never reopened without the viewer choosing Connect.
+                replacement.resume_only = bool(previous.owner_secret)
                 try:
                     status = replacement.pair()
                     if status.get('version') != VERSION:
@@ -196,9 +217,37 @@ class Listener:
                 except (OSError, ValueError, KeyError):
                     continue
                 self.remote = replacement
-                self.candidates = candidates
+                self.candidates = [(base, context, route)] + [item for item in self.candidates if item[0] != base]
                 return replacement
             return None
+
+    @staticmethod
+    def stages(mode, owner):
+        """Tailscale first, then the local network, then the internet."""
+        if mode != 'auto':
+            return (mode,)
+        return ('tailscale', 'lan', 'internet') if owner else ('lan', 'internet')
+
+    def find(self, stage, code, owner, address, wait):
+        """Hosts reachable one way. An address typed in the viewer picks the host."""
+        if stage == 'internet':
+            return find_internet(code, wait=wait, owner=owner) if owner else find_internet(code, wait=wait)
+        if stage == 'lan':
+            if address and not (is_tailscale(address) and self.mode == 'auto'):
+                return [direct_candidate(address, code, owner=owner) if owner else direct_candidate(address, code)]
+            return find_lan(code, owner=owner) if owner else find_lan(code)
+        if is_tailscale(address):
+            return [direct_candidate(address, code, owner=owner)]
+        hosts = find_tailscale(owner)
+        if address and hosts:
+            # A LAN address was typed. Use Tailscale only to reach that same
+            # computer; its certificate is the same on every network.
+            try:
+                wanted = certificate_of(direct_candidate(address, code, owner=owner)[1])
+            except (OSError, ValueError):
+                return hosts        # Away from that network: the address cannot be checked
+            return [item for item in hosts if certificate_of(item[1]) == wanted]
+        return hosts
 
     def install_routes(self):
         app = self.app
@@ -277,39 +326,38 @@ class Listener:
                 mode = data.get('mode', 'auto')
                 if mode not in ('auto', 'lan', 'internet'):
                     raise ValueError('Unknown connection mode.')
-                candidates, errors = [], []
-                if mode != 'internet':
-                    if data.get('address'):
-                        try:
-                            candidates.append(direct_candidate(data['address'].strip(), code, owner=owner) if owner else direct_candidate(data['address'].strip(), code))
-                        except (OSError, ValueError) as exc:
-                            errors.append('Direct LAN: ' + str(exc))
-                    else:
-                        try:
-                            candidates.extend(find_lan(code, owner=owner) if owner else find_lan(code))
-                        except OSError as exc:
-                            errors.append('LAN discovery: ' + str(exc))
-                # Prefer LAN, then discover internet only if needed.
-                for stage in ('lan', 'internet'):
-                    if stage == 'internet':
-                        if mode == 'lan':
-                            break
-                        try:
-                            candidates = supplied or (find_internet(code, wait=15, owner=owner) if owner else find_internet(code, wait=15))
-                        except (OSError, ValueError) as exc:
-                            errors.append('Internet discovery: ' + str(exc))
-                            candidates = []
+                address = data.get('address') or ''
+                if not isinstance(address, str):
+                    raise ValueError('Invalid host address.')
+                address = address.strip()
+                self.mode, self.address = mode, address
+                names = dict(tailscale='Tailscale', lan='Local network', internet='Internet')
+                errors = []
+                for stage in self.stages(mode, owner):
+                    try:
+                        candidates = supplied if stage == 'internet' and supplied else self.find(stage, code, owner, address, 15)
+                        if not candidates:
+                            errors.append(names[stage] + ': no running RoomCam host found.')
+                    except (OSError, ValueError) as exc:
+                        errors.append(f'{names[stage]}: {exc}')
+                        continue
+                    if stage != 'internet' and len(candidates) > 1:
+                        found = ', '.join(urllib.parse.urlsplit(item[0]).hostname for item in candidates)
+                        return jsonify(error=f'More than one computer is running RoomCam: {found}.',
+                                       hint='Open Connection options and enter the one you want under Host IPv4 address.'), 409
                     for base, context, route in candidates:
                         try:
                             remote = (Remote(base, context, route, code, secrets.token_urlsafe(32), username, owner_secret)
                                 if owner_secret else Remote(base, context, route, code, password))
                             status = remote.pair()
                             if status.get('version') != VERSION:
-                                raise ValueError('Incompatible host. Install the matching control-center host and listener.')
+                                raise ValueError('Incompatible host. Install the matching webcam_server and viewer.')
                             self.remote = remote
                             self.candidates = list(candidates)
                             self.recovery_after = 0
                             return jsonify(connected=True, route=route, host=status['host'], platform=status['platform'], version=status['version'])
+                        except Refused as exc:
+                            return jsonify(error=str(exc)), 403
                         except urllib.error.HTTPError as exc:
                             if exc.code in (401, 403):
                                 errors.append('Viewer authorization was rejected. Use your private connection password.')
@@ -319,9 +367,8 @@ class Listener:
                                 errors.append(f'{route}: HTTP {exc.code}')
                         except (OSError, ValueError, KeyError) as exc:
                             errors.append(route + ': ' + str(exc))
-                    candidates = []
-                return jsonify(error='Could not connect. Make sure webcam_server is running. ' + ' '.join(errors[-3:]),
-                               hint='LAN uses port 2220. Internet routes use Cloudflare or Pinggy. The host needs no code or password entry.'), 503
+                return jsonify(error='Could not connect. Make sure webcam_server is running. ' + ' '.join(errors[-4:]),
+                               hint='Tailscale and LAN use port 2220. Internet routes use Cloudflare or Pinggy. The host needs no code or password entry.'), 503
             except (ValueError, OSError) as exc:
                 return jsonify(error=str(exc)), 400
             finally:
@@ -439,7 +486,10 @@ class Listener:
                     error = json.loads(exc.read(4096)).get('error')
                 except (ValueError, AttributeError):
                     error = None
-                return jsonify(error=error or f'Host returned HTTP {exc.code}'), exc.code
+                ended = exc.code == 401
+                if ended and self.remote is remote:
+                    self.remote = None      # Stopped at the host
+                return jsonify(error=error or f'Host returned HTTP {exc.code}', ended=ended), 409 if ended else exc.code
             except (OSError, ValueError) as exc:
                 return jsonify(error='Host connection lost: ' + str(exc)), 502
 

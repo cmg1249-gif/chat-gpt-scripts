@@ -1,4 +1,4 @@
-"""Zero-configuration host: encrypted LAN + public tunnel, listener-owned setup."""
+"""Zero-configuration host: the viewer sets everything up, this computer can always stop it."""
 import atexit
 import hmac
 import ipaddress
@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import queue
 import re
 import secrets
 import sys
@@ -14,15 +15,31 @@ import threading
 import time
 import urllib.parse
 
-from flask import jsonify, request
+from flask import g, jsonify, request
 from werkzeug.serving import make_server
 from connection import Tunnel
 from control_protocol import APP, PORT, Discovery, make_certificate, new_code, sign, topic_for, relay_url, connection_details
 from control_terminal import Terminal
-from control_profiles import VERSION, read_host_profile
+from control_profiles import VERSION
 from control_owner import OwnerAuth, owner_topic, session_proof
 from control_owner_public import OWNER_PUBLIC_KEY
+import host_lifetime
+from tailnet import is_tailscale
 
+# With no contact for this long the viewer is gone, even if it lost power and
+# never said goodbye. End the session so the popup stays truthful.
+SESSION_IDLE_SECONDS = 900
+
+
+class Session:
+    def __init__(self, username, password, address, route):
+        self.id = secrets.token_hex(8)
+        self.username, self.password = username, password
+        self.address, self.route = address, route
+
+    def matches(self, auth):
+        return bool(auth and hmac.compare_digest((auth.username or '').encode(), self.username.encode())
+                    and hmac.compare_digest((auth.password or '').encode(), self.password.encode()))
 
 
 class ControlHost:
@@ -40,7 +57,94 @@ class ControlHost:
         self.internet_status = 'Starting'
         self.tunnel = None
         self.started = time.monotonic()
+        self.session = None             # The connected viewer
+        self.ended = None               # (session, why) for the last one
+        self.refuse_next = False        # Set by the checkbox in the popup
+        self.epoch = 0                  # Changes whenever a session starts or ends
+        self.last_contact = 0
+        self.session_lock = threading.RLock()
         self.install_routes()
+
+    # ---- Sessions -------------------------------------------------------------
+
+    def begin_session(self, session):
+        """Open access for a verified login, or return False to refuse it once."""
+        with self.session_lock:
+            if self.refuse_next:
+                self.refuse_next = False
+                self.server.log(f'Refused one connection from {session.username} ({session.address}, {session.route}).')
+                return False
+            self.end_session('A newer connection replaced this one.')
+            self.epoch += 1
+            self.session, self.last_contact = session, time.monotonic()
+            self.server.USERNAME, self.server.PASSWORD = session.username, session.password
+        self.server.log(f'{session.username} connected ({session.address}, {session.route}).')
+        return True
+
+    def stop_sharing(self, refuse_next):
+        with self.session_lock:
+            # Decide before revoking, so an instant reconnect cannot slip in.
+            self.refuse_next = refuse_next
+            self.end_session('Sharing was stopped on the other computer.')
+
+    def end_session(self, why):
+        """Revoke first, then switch everything off."""
+        with self.session_lock:
+            session, self.session = self.session, None
+            if session:
+                self.epoch += 1
+                self.server.PASSWORD = None
+                self.ended = (session, why)
+            self.halt(why)
+        if session:
+            self.server.log('Sharing ended. ' + why)
+
+    def halt(self, why):
+        server = self.server
+        server.desktop_wanted = False
+        server.camera_wanted = False
+        server.mic_wanted = False
+        for action in (server.stop_camera, server.stop_mic, lambda: server.mixer.set_desktop(False), lambda: self.terminal.close(why)):
+            try:
+                action()
+            except Exception as exc:  # noqa: BLE001 - one failure must not keep the rest on
+                server.log(f'While stopping: {exc}')
+
+    def expire_session(self):
+        if self.session and time.monotonic() - self.last_contact > SESSION_IDLE_SECONDS:
+            self.end_session('The viewer stopped responding.')
+
+    def activity(self):
+        """What the viewer is using now, for the host's own display."""
+        server = self.server
+        return [name for name, on in (
+            ('Camera', server.camera is not None), ('Screen', server.desktop_wanted),
+            ('Microphone', server.mic_stream is not None),
+            ('Computer sound', server.mixer.desktop_subscription is not None),
+            ('Terminal', self.terminal.read()['running'])) if on]
+
+    def origin(self, endpoint):
+        """Where a login came from, in words for the popup."""
+        address = request.remote_addr or ''
+        if self.tunnel and endpoint in self.tunnel.urls:
+            return 'the internet', 'relay'
+        if is_tailscale(address):
+            return address, 'Tailscale'
+        if address.startswith('127.'):
+            return address, 'this computer'
+        return address, 'local network'
+
+    def fenced(self, chunks, epoch):
+        """A stream belongs to the session that opened it."""
+        try:
+            for chunk in chunks:
+                if epoch != self.epoch:
+                    return
+                self.last_contact = time.monotonic()
+                yield chunk
+        finally:
+            if hasattr(chunks, 'close'):
+                chunks.close()
 
     def identity(self, nonce=''):
         return sign(dict(app=APP, version=VERSION, owner=self.owner_auth.public if self.owner_auth else None, host=platform.node(), platform=platform.system(),
@@ -96,12 +200,35 @@ class ControlHost:
                 if request.headers.get('X-RoomCam-Control') != '1' or request.headers.get('Origin'):
                     return jsonify(error='Use the RoomCam listener to control this host.'), 403
             public = ('/pair-info', '/pair') if not self.owner_auth else ('/owner-challenge', '/owner-auth')
-            if request.path not in public and not server.is_authorized(request.authorization):
-                return jsonify(error='Pair this host from the listener first.'), 401
+            if request.path in public:
+                return None
+            epoch = self.epoch
+            if not server.is_authorized(request.authorization):
+                session, why = self.ended or (None, '')
+                if session and session.matches(request.authorization):
+                    return jsonify(error=why), 401
+                return jsonify(error='Connect from the viewer first.'), 401
+            g.epoch = epoch
+            self.last_contact = time.monotonic()
             return None
+
+        def settle(response):
+            epoch = g.get('epoch')
+            if epoch is None:
+                return response
+            if epoch != self.epoch:
+                # Stop Sharing landed while this request was running. Undo
+                # anything it may have switched on.
+                response.close()
+                self.halt('Sharing stopped')
+                return jsonify(error='Sharing has stopped.'), 401
+            if request.path in ('/video', '/audio') and response.is_streamed:
+                response.response = self.fenced(response.response, epoch)
+            return response
 
         # Replace the legacy first-claim pairing gate for this new entry point.
         app.before_request_funcs[None] = [protect]
+        app.after_request_funcs[None] = [settle]
 
         @app.get('/owner-challenge')
         def owner_challenge():
@@ -112,6 +239,7 @@ class ControlHost:
                 if not self.endpoint_allowed(endpoint):
                     return jsonify(error='This address is not a route to this host.'), 403
                 challenge = self.owner_auth.challenge(endpoint, self.certificate)
+                challenge['version'] = VERSION
                 if server.PASSWORD:
                     challenge['connection_proof'] = session_proof(challenge, server.PASSWORD)
                 return jsonify(challenge)
@@ -129,16 +257,16 @@ class ControlHost:
                 username, password = self.owner_auth.accept(payload)
             except ValueError as exc:
                 return jsonify(error=str(exc)), 403
-            with server.pair_lock:
-                self.terminal.close('Viewer connected')
-                server.stop_camera()
-                server.stop_mic()
-                server.desktop_wanted = False
-                server.camera_wanted = False
-                server.mixer.set_desktop(False)
-                server.USERNAME, server.PASSWORD = username, password
-            server.log('Private owner viewer connected.')
+            address, route = self.origin(payload['endpoint'])
+            if not self.begin_session(Session(username, password, address, route)):
+                return jsonify(error='The sharing computer refused this connection.'), 423
             return jsonify(ok=True, code=self.code)
+
+        @app.post('/control/end')
+        def end():
+            self.end_session('The viewer disconnected.')
+            g.epoch = None
+            return jsonify(ok=True)
 
         @app.get('/control/identity')
         def identity():
@@ -186,70 +314,56 @@ class ControlHost:
                 return jsonify(error=str(exc)), 400
 
     def close(self):
-        self.terminal.close('Sharing host stopped')
+        self.end_session('RoomCam was closed on the sharing computer.')
 
 
-def show_host(control, stop, headless=False):
-    """Keep normal operation in the tray; never open a pairing window."""
-    if headless:
-        print('RoomCam sharing host ' + VERSION, flush=True)
-        stop.wait()
-        return
-    import pystray
-    from PIL import Image, ImageDraw
-    image = Image.new('RGB', (64, 64), '#172b3a')
-    draw = ImageDraw.Draw(image)
-    draw.rectangle((10, 12, 54, 45), outline='#65e3a0', width=4)
-    draw.ellipse((24, 22, 40, 38), fill='#65e3a0')
+def show_host(control, stop):
+    """Run the popup and tray until someone quits."""
+    from host_popup import HostPopup
+    from host_tray import Tray
+    clicks = queue.SimpleQueue()        # Tray clicks arrive on another thread
 
-    def close(icon, item=None):
-        stop.set()
-        icon.stop()
+    def stop_sharing(refuse_next):
+        # Closing a shell can take a moment. Keep the window responsive.
+        threading.Thread(target=control.stop_sharing, args=(refuse_next,), daemon=True).start()
 
-    icon = pystray.Icon('roomcam-control', image, 'RoomCam starting',
-        menu=pystray.Menu(pystray.MenuItem('Stop sharing and close shell', close, default=True)))
-    failures = []
+    popup = HostPopup(on_stop=stop_sharing, on_refuse=lambda value: setattr(control, 'refuse_next', value), on_quit=stop.set)
+    tray = Tray(on_open=lambda: clicks.put(popup.open), on_stop=lambda: clicks.put(popup.stop), on_quit=stop.set)
+    tray.ready.wait(5)
 
-    def setup(tray):
-        try:
-            tray.visible = True
-            while not stop.is_set():
-                shell = control.terminal.read()['running']
-                server = control.server
-                capture = (server.camera is not None or server.desktop_wanted or
-                           server.mic_stream is not None or server.mixer.desktop_subscription is not None)
-                state = 'SHELL ACTIVE' if shell else ('Capture active' if capture else 'Capture off')
-                paired = 'Paired' if server.PASSWORD else 'Waiting for viewer'
-                tray.title = f'RoomCam - {paired} - {state}'
-                if stop.wait(.5):
-                    break
-        except Exception as exc:
-            failures.append(exc)
-        finally:
-            stop.set()
-            tray.stop()
+    def refresh():
+        if stop.is_set():
+            popup.root.quit()
+            return
+        control.expire_session()
+        popup.tray_changed(tray.available)
+        session = control.session
+        if session:
+            using = control.activity()
+            popup.show_sharing(session.id, session.username, session.address, session.route, using)
+            tray.update(f'RoomCam - {session.username} connected - ' + (', '.join(using) or 'capture off'), True)
+        else:
+            popup.show_waiting(control.refuse_next)
+            tray.update('RoomCam - Next connection will be refused' if control.refuse_next else 'RoomCam - Nobody connected', False)
+        while not clicks.empty():
+            clicks.get()()
+        popup.root.after(200, refresh)
 
     try:
-        icon.run(setup=setup)
-        if failures:
-            raise RuntimeError('RoomCam could not display its tray status.') from failures[0]
+        refresh()
+        popup.root.mainloop()
     finally:
         stop.set()
-        icon.stop()
+        popup.close()
+        tray.close()
 
 
 def run(server):
-    import argparse
-    parser = argparse.ArgumentParser(description='RoomCam sharing host — all setup happens in the listener')
-    parser.add_argument('--headless', action='store_true', help='Run without a tray for command-line diagnostics')
-    parser.add_argument('--local', action='store_true', help='Local diagnostic mode; no tunnel or LAN discovery')
-    parser.add_argument('--session-file', help=argparse.SUPPRESS)
-    parser.add_argument('--stop-after', type=float, default=0, help=argparse.SUPPRESS)
-    args = parser.parse_args()
-    directory = Path(sys.executable).parent if getattr(sys, 'frozen', False) else Path(__file__).parent
+    """Start the host. No options: every setting lives on the viewer."""
     control = ControlHost(server, owner_public=OWNER_PUBLIC_KEY)
     stop = server.shutdown
     atexit.register(control.close)
+    host_lifetime.bind(stop, server.log)
     web = lan = relay_web = discovery = None
     with tempfile.TemporaryDirectory(prefix='roomcam-session-') as scratch:
         try:
@@ -257,7 +371,7 @@ def run(server):
             web = make_server('127.0.0.1', 0, server.app, threaded=True)
             threading.Thread(target=web.serve_forever, daemon=True).start()
             try:
-                lan = make_server('127.0.0.1' if args.local else '0.0.0.0', 0 if args.local else PORT,
+                lan = make_server('0.0.0.0', PORT,
                                   server.app, threaded=True, ssl_context=tls_context)
                 control.port = lan.server_port
                 threading.Thread(target=lan.serve_forever, daemon=True).start()
@@ -265,31 +379,22 @@ def run(server):
             except (OSError, SystemExit) as exc:
                 control.lan_status = f'Unavailable (port {PORT} in use)'
                 server.log(f'LAN could not start: {exc}')
-            if not args.local:
-                if lan:
-                    try:
-                        discovery = Discovery(control.code, control.identity, topic=owner_topic(OWNER_PUBLIC_KEY))
-                    except OSError as exc:
-                        server.log(f'Automatic LAN discovery unavailable: {exc}. Enter the host IP in the listener.')
-                if lan:
-                    relay_port = lan.server_port
-                else:
-                    relay_web = make_server('127.0.0.1', 0, server.app, threaded=True, ssl_context=tls_context)
-                    threading.Thread(target=relay_web.serve_forever, daemon=True).start()
-                    relay_port = relay_web.server_port
-                from control_relay import InternetRoutes
-                control.tunnel = InternetRoutes(web.server_port, relay_port, owner_topic(OWNER_PUBLIC_KEY), server.log, control.advert, server.session_id)
-                server.tunnel = control.tunnel
-                threading.Thread(target=control.tunnel.run, daemon=True).start()
+            if lan:
+                try:
+                    discovery = Discovery(control.code, control.identity, topic=owner_topic(OWNER_PUBLIC_KEY))
+                except OSError as exc:
+                    server.log(f'Automatic LAN discovery unavailable: {exc}. Enter the host IP in the viewer.')
+                relay_port = lan.server_port
             else:
-                control.internet_status = 'Local test mode'
-            if args.session_file:
-                Path(args.session_file).write_text(json.dumps(dict(code=control.code, port=control.port, certificate=control.certificate,
-                                                                  origin_port=web.server_port)), encoding='utf-8')
-            if args.stop_after:
-                threading.Timer(args.stop_after, stop.set).start()
+                relay_web = make_server('127.0.0.1', 0, server.app, threaded=True, ssl_context=tls_context)
+                threading.Thread(target=relay_web.serve_forever, daemon=True).start()
+                relay_port = relay_web.server_port
+            from control_relay import InternetRoutes
+            control.tunnel = InternetRoutes(web.server_port, relay_port, owner_topic(OWNER_PUBLIC_KEY), server.log, control.advert, server.session_id)
+            server.tunnel = control.tunnel
+            threading.Thread(target=control.tunnel.run, daemon=True).start()
             server.mixer.start()
-            show_host(control, stop, args.headless)
+            show_host(control, stop)
         finally:
             stop.set()
             control.close()

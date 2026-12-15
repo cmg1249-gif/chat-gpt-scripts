@@ -1,38 +1,68 @@
-# RoomCam Control Center — 3.0.3 preview
+# RoomCam Control Center — 3.0.6 preview
 
-This owner build restores the v2.0.2 setup experience with a browser dashboard, camera/desktop and audio controls, an interactive PowerShell or Bash terminal, and independent internet routes. Windows and Linux hosts and viewers can be mixed.
+Built on v3.0.3. The browser dashboard and master-password login are unchanged. This version tries Tailscale first, moves every setting to the viewer, and gives the sharing computer one clear window with a Stop button.
+
+**This is an owner build. Only run `webcam_server` on a computer whose users know about it, and only if you want this build's owner to be able to see its screen and camera, hear its audio and use a terminal on it.** The correct master password connects without asking for approval.
 
 ## Start
 
-1. On a sharing computer you are authorized to administer, download and run **webcam_server.exe** (Windows) or **webcam_server.elf** (Linux). It shows a system tray icon with activity status and **Stop sharing and close shell**. No pairing window, code, approval click or viewer-generated host package is required. Camera, microphone, desktop sound and shell start off.
-2. On the viewing computer, run **viewer.exe** or **viewer.elf**. Enter a username and your **private connection password**, then click **Connect to computer**. On the owner's configured viewer, leave the password blank to use the privately saved credential. This also works for a first-ever internet connection.
-3. Use **Start viewing**, the audio buttons, or **Terminal → Open terminal**. Shell commands execute on the sharing computer with the sharing user's permissions.
-4. Use **Disconnect** to stop capture and close the shell, or use **Stop** from the host's tray. Closing a browser tab alone does not stop the host. The shell closes after 15 minutes without keyboard input.
+1. On the sharing computer, run **webcam_server.exe** (Windows) or **webcam_server.elf** (Linux). There is nothing to set up: no settings file, options or password. It waits in the system tray. If the desktop has no tray, its window stays available instead.
+2. On the viewing computer, run **viewer.exe** or **viewer.elf**. Enter a username and the master password, then click **Connect to computer**. If the viewer already has the password saved, leave the field blank.
+3. Use **Start viewing**, the audio buttons, or **Terminal → Open terminal**. Terminal commands run with the sharing user's permissions. Camera, microphone, desktop sound and terminal all start off.
+4. Click **Disconnect** when finished.
 
-The public downloads contain the owner's **public verification key only**. The private credential is supplied separately to the owner and never published. These executables accept only that owner's credential; arbitrary newly chosen passwords do not work. An additional authorized viewer can enter the same private credential in its password field, or privately store it as `owner-password.txt` in `%LOCALAPPDATA%/RoomCam/listener` (Windows) or `~/.local/share/RoomCam/listener` (Linux). No credential file belongs on the sharing computer. Keep the private credential and backups private. Changing the owner key requires a matching host build.
+Use the 3.0.6 host and viewer together.
 
-Use matching **3.0.3 preview** applications. The host ignores adjacent 3.0.2 private-package settings in its normal control-center mode. Old code/package endpoints remain for legacy diagnostic fixtures; production owner hosts reject first-claim pairing.
+## On the sharing computer
+
+A window opens every time someone connects. It shows who connected, where from, what they can do, and what is in use.
+
+- **STOP SHARING** ends the connection, all capture and the terminal.
+- **Refuse the next connection**: tick it before clicking Stop, and the next login is turned away once, even with the correct password. The one after that is accepted. Without the tick, the viewer can reconnect straight away.
+- **Hide** closes the window while sharing continues. Click the tray icon to bring it back.
+- The tray menu has **Open RoomCam**, **Stop Sharing** and **Quit RoomCam**. Quit to block all connections.
+
+RoomCam does not start itself with the computer. A connection with no viewer activity ends after 15 minutes.
+
+## Change the window
+
+Everything about it is in `host_popup.py`: words in `TEXT`, colors in `COLORS`, sizes in `SIZES`. Preview it without starting RoomCam:
+
+```
+python host_popup.py
+python host_popup.py waiting
+```
 
 ## Connections
 
-- **Automatic** tries LAN first, then Cloudflare and an independent Pinggy encrypted relay. Both providers run independently. Generic addresses such as `trycloudflare.com` are rejected.
-- LAN uses encrypted TCP **2220** and UDP **2220** discovery. An optional host IPv4 address can be entered in the viewer if broadcast discovery is blocked. Firewall rules and school Wi-Fi isolation can still prevent LAN access.
-- Cloudflare has QUIC/HTTP2 transport fallback over UDP/TCP **7844**. Pinggy uses the system's OpenSSH client (`ssh` and `ssh-keygen`) on TCP **443**, with a disposable SSH identity. The app does not install OpenSSH. The relay forwards host TLS; no browser certificate exception is needed. Networks allowing only browser HTTPS may still block SSH on 443.
-- Both internet providers currently use **ntfy.sh** for discovery. This is a remaining shared dependency. If discovery or both relays are blocked, ordinary internet access alone does not guarantee a connection. Free Pinggy tunnels expire after an hour; the app reconnects and advertises a new address. Interrupted audio/video streams may need restarting.
-- Read-only operations can recover through another route. An authenticated proof from the current host permits reuse of the current session without closing its shell. A host restart requires fresh authorization. Shell commands are never replayed automatically after a connection error.
+**Automatic** tries these in order:
 
-## Authorization
+1. **Tailscale**, if it is signed in on both computers. The viewer checks the online computers on your tailnet for RoomCam. It only reads Tailscale's status; it never signs in or changes settings.
+2. **Local network**, over encrypted TCP **2220** with UDP **2220** discovery. Enter the host's IPv4 address in the viewer if discovery is blocked.
+3. **Internet**, through Cloudflare and then Pinggy. Both use **ntfy.sh** for discovery. Pinggy needs the OpenSSH client on the sharing computer.
 
-The viewer signs a fresh, one-use host challenge with Ed25519. A separately generated session password is encrypted to that challenge's X25519 key using HKDF and AES-GCM, and the ciphertext is included in the signature. The signature binds the destination URL and host certificate. The host rejects public tunnel destinations that it does not own; the viewer checks that LAN/Pinggy terminate TLS at the same host supplying the challenge. The private owner credential never leaves the viewer. Wrong signatures, changed payloads, expired challenges and replays are rejected. Each new login rotates the host's API password and closes previous capture and shell activity.
+Windows may ask about firewall access the first time the host runs. Tailscale and local connections need it allowed for the network in use. A refused login is final for that attempt: the viewer does not retry it on another route.
 
-Discovery records are public candidates, not proof of a host's identity. They can be spoofed or blocked. They contain neither the owner credential nor an API password. A spoofed discovery endpoint cannot relay a login proof to another host and obtain its encrypted API password. The local gateway uses a one-use launch token, HttpOnly SameSite cookie, CSRF token, loopback Host/Origin checks and a restricted proxy. The tray makes capture/shell activity visible and provides local Stop. There is no elevation or persistence installation.
+If several of your computers are running RoomCam, the viewer asks for the IPv4 address of the one you want.
 
-Automatic discovery is intended for one active sharing host per owner build. With several hosts running under the same credential, it may choose another owned host; stop other hosts or use the explicit LAN IPv4 option. Named selection of multiple internet hosts is not implemented. Connecting a second viewer to the same host replaces its previous session and closes its old capture/shell.
+## Login security
 
-## Linux and diagnostics
+The downloads contain only the owner's **public verification key**. The private credential is never published, and passwords you make up will not work. Another authorized viewer can enter it, or keep it as `owner-password.txt` in `%LOCALAPPDATA%\RoomCam\listener` (Windows) or `~/.local/share/RoomCam/listener` (Linux). Never put it on the sharing computer.
 
-Linux binaries target x86_64 Ubuntu 24.04/WSL2, glibc 2.39. Desktop capture needs X11; native Wayland capture is unsupported. System audio requires PulseAudio/PipeWire-Pulse and `pactl` / `parec`. A VM with no audio device may return an explicit audio-backend error.
+Each login signs a fresh one-use challenge bound to the destination and the host's certificate. Wrong, changed, expired or replayed logins are rejected. A new login replaces the previous one. Discovery records are public hints, not proof of identity.
 
-Extract the Linux bundle with executable permissions preserved. Normal host operation requires a working tray. `--headless` is an explicit command-line diagnostic option. `CheckConnection` exercises generated media without capturing a real camera, desktop or microphone; `--self-test` runs regression tests, `--internet` tests Cloudflare and `--relay` tests Pinggy. See **verification/OWNER-LOGIN.md** for this release's checks and limits, and **verification/REDUNDANCY.md** for the earlier transport checks.
+## Linux
 
-Source requires Python 3.12 and the platform requirements. Build with `camera-desktop-sharing/build.ps1` or `linux/camera-desktop-sharing/build.sh`; synchronize common modules with `python sync_control_center.py`.
+The binaries target x86_64 with glibc 2.39 or newer. Desktop capture needs X11; Wayland is unsupported. System sound needs PulseAudio or PipeWire-Pulse. Run `chmod +x` on each downloaded file.
+
+## Build from source
+
+Use Python 3.12, the platform's `requirements.txt`, PyInstaller and the official `cloudflared` binary:
+
+```
+python build_roomcam.py --cloudflared PATH
+```
+
+Edit shared files in `camera-desktop-sharing/`, then run `python sync_control_center.py` to copy them to the Linux folder. `webcam_server.py` and `test_combined.py` are kept separately for each platform.
+
+See [release verification and limits](verification/RELEASE-v3.0.6.md).
